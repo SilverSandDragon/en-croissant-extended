@@ -17,7 +17,9 @@ import { makeSan, parseSan } from "chessops/san";
 import { commands, type Outcome, type Score, type Token } from "@/bindings";
 import { ANNOTATION_INFO, isBasicAnnotation, NAG_INFO } from "./annotation";
 import { parseSanOrUci, positionFromFen } from "./chessops";
+import type { MoveClassification } from "./moveClassification";
 import { harmonicMean, isPrefix, mean } from "./misc";
+import { getGamePhases } from "./phase";
 import { formatScore, getAccuracy, getCPLoss, INITIAL_SCORE, resolveMateScore } from "./score";
 import {
     createNode,
@@ -593,6 +595,12 @@ type ColorMap<T> = {
 };
 
 export function getGameStats(root: TreeNode) {
+    const emptyClasses = (): Record<MoveClassification, number> => ({
+        book: 0, best: 0, excellent: 0, good: 0, brilliant: 0, great: 0,
+        inaccuracy: 0, mistake: 0, miss: 0, blunder: 0,
+    });
+    const whiteClassifications = emptyClasses();
+    const blackClassifications = emptyClasses();
     const whiteAnnotations = {
         "??": 0,
         "?": 0,
@@ -623,6 +631,19 @@ export function getGameStats(root: TreeNode) {
         white: [],
         black: [],
     };
+    const phaseAccuracies: Record<"opening" | "middlegame" | "endgame", ColorMap<number[]>> = {
+        opening: { white: [], black: [] },
+        middlegame: { white: [], black: [] },
+        endgame: { white: [], black: [] },
+    };
+    const phaseBoards: Chess[] = [];
+    let phaseNode = root;
+    while (phaseNode.children.length > 0) {
+        phaseNode = phaseNode.children[0];
+        const [board] = positionFromFen(phaseNode.fen);
+        if (board) phaseBoards.push(board);
+    }
+    const phases = getGamePhases(phaseBoards);
     let node = root;
     while (node.children.length > 0) {
         node = node.children[0];
@@ -636,12 +657,23 @@ export function getGameStats(root: TreeNode) {
             }
         }
         const color = node.halfMoves % 2 === 1 ? "white" : "black";
+        if (node.classification) {
+            (color === "white" ? whiteClassifications : blackClassifications)[node.classification]++;
+        }
         totalMoves++;
         const score = node.score && resolveMateScore(node.score.value, node.fen);
         if (score) evaluatedMoves++;
         if (score && prevScore) {
+            const accuracy = getAccuracy(prevScore, score, color);
             cplosses[color].push(getCPLoss(prevScore, score, color));
-            accuracies[color].push(getAccuracy(prevScore, score, color));
+            accuracies[color].push(accuracy);
+            const plyIndex = node.halfMoves - 1;
+            const phase = phases.endgamePly !== null && plyIndex >= phases.endgamePly
+                ? "endgame"
+                : phases.middlegamePly !== null && plyIndex >= phases.middlegamePly
+                  ? "middlegame"
+                  : "opening";
+            phaseAccuracies[phase][color].push(accuracy);
         }
         prevScore = score;
     }
@@ -657,8 +689,15 @@ export function getGameStats(root: TreeNode) {
         blackCPL,
         whiteAccuracy,
         blackAccuracy,
+        phaseAccuracy: {
+            opening: { white: harmonicMean(phaseAccuracies.opening.white), black: harmonicMean(phaseAccuracies.opening.black) },
+            middlegame: { white: harmonicMean(phaseAccuracies.middlegame.white), black: harmonicMean(phaseAccuracies.middlegame.black) },
+            endgame: { white: harmonicMean(phaseAccuracies.endgame.white), black: harmonicMean(phaseAccuracies.endgame.black) },
+        },
         whiteAnnotations,
         blackAnnotations,
+        whiteClassifications,
+        blackClassifications,
     };
 }
 

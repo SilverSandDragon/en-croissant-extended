@@ -1,6 +1,4 @@
 import {
-  Badge,
-  Button,
   Group,
   Paper,
   Progress,
@@ -21,7 +19,8 @@ import EvalChart from "@/components/common/EvalChart";
 import ProgressButton from "@/components/common/ProgressButton";
 import { TreeStateContext } from "@/components/common/TreeStateContext";
 import { activeTabAtom, currentReportModalOpenAtom } from "@/state/atoms";
-import { ANNOTATION_INFO, isBasicAnnotation } from "@/utils/annotation";
+import { MoveClassBadge } from "@/components/common/MoveClassMarker";
+import { MOVE_CLASS_INFO, type MoveClassification } from "@/utils/moveClassification";
 import { getGameStats } from "@/utils/chess";
 
 import ReportModal from "./ReportModal";
@@ -48,6 +47,8 @@ function ReportPanel() {
       ? t("Board.Analysis.Regenerate")
       : t("Board.Analysis.GenerateReport");
   const hasAnnotations =
+    Object.values(stats.whiteClassifications).some(Boolean) ||
+    Object.values(stats.blackClassifications).some(Boolean) ||
     Object.values(stats.whiteAnnotations).some(Boolean) ||
     Object.values(stats.blackAnnotations).some(Boolean);
 
@@ -132,10 +133,11 @@ type Stats = ReturnType<typeof getGameStats>;
 type Side = "white" | "black";
 
 const GameStats = memo(
-  function GameStats({ whiteAnnotations, blackAnnotations }: Stats) {
+  function GameStats({ whiteClassifications, blackClassifications, phaseAccuracy }: Stats) {
     const { t } = useTranslation();
-    const store = useContext(TreeStateContext)!;
-    const goToAnnotation = useStore(store, (s) => s.goToAnnotation);
+    const classes: MoveClassification[] = [
+      "brilliant", "great", "best", "excellent", "good", "book", "inaccuracy", "mistake", "miss", "blunder",
+    ];
 
     return (
       <Paper withBorder px="xs" py={4}>
@@ -152,25 +154,14 @@ const GameStats = memo(
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {Object.keys(ANNOTATION_INFO)
-              .filter(isBasicAnnotation)
-              .map((annotation) => {
-                const { name, color, translationKey } = ANNOTATION_INFO[annotation];
-                const label = translationKey ? t(`Annotate.${translationKey}`) : name;
-                const active = whiteAnnotations[annotation] + blackAnnotations[annotation] > 0;
+            {classes.map((classification) => {
+                const { label } = MOVE_CLASS_INFO[classification];
+                const active = whiteClassifications[classification] + blackClassifications[classification] > 0;
                 return (
-                  <Table.Tr key={annotation}>
+                  <Table.Tr key={classification}>
                     <Table.Th scope="row">
                       <Group gap="xs" wrap="nowrap">
-                        <Badge
-                          variant="light"
-                          color={active ? color : "gray"}
-                          w={32}
-                          px={0}
-                          style={{ flexShrink: 0 }}
-                        >
-                          {annotation}
-                        </Badge>
+                        <MoveClassBadge classification={classification} size={20} />
                         <Text
                           size="sm"
                           c={active ? undefined : "dimmed"}
@@ -181,25 +172,22 @@ const GameStats = memo(
                       </Group>
                     </Table.Th>
                     {(["white", "black"] as const).map((side) => {
-                      const count = (side === "white" ? whiteAnnotations : blackAnnotations)[
-                        annotation
+                      const count = (side === "white" ? whiteClassifications : blackClassifications)[
+                        classification
                       ];
                       const player = side === "white" ? t("Common.WHITE") : t("Common.BLACK");
                       return (
                         <Table.Td key={side} ta="center">
                           {count ? (
-                            <Button
+                            <Text
                               size="xs"
-                              variant="light"
-                              color={color}
-                              fullWidth
-                              px={0}
-                              c="var(--mantine-color-text)"
+                              ta="center"
+                              p={4}
+                              style={{ borderRadius: 4, background: `color-mix(in srgb, ${MOVE_CLASS_INFO[classification].background} 24%, transparent)` }}
                               aria-label={`${player}, ${label}, ${count}`}
-                              onClick={() => goToAnnotation(annotation, side)}
                             >
                               {count}
-                            </Button>
+                            </Text>
                           ) : (
                             <Text size="sm" c="dimmed" lh="1.875rem">
                               0
@@ -211,14 +199,37 @@ const GameStats = memo(
                   </Table.Tr>
                 );
               })}
+            <Table.Tr>
+              <Table.Th scope="row" colSpan={3} pt="sm">
+                <Text size="sm" fw={600}>{t("Board.Analysis.AccuracyByPhase", "Accuracy by phase")}</Text>
+              </Table.Th>
+            </Table.Tr>
+            {(["opening", "middlegame", "endgame"] as const).map((phase) => (
+              <Table.Tr key={phase}>
+                <Table.Th scope="row">
+                  <Text size="sm">{t(`Board.Analysis.${phase === "middlegame" ? "Middlegame" : phase === "endgame" ? "Endgame" : "Opening"}`)}</Text>
+                </Table.Th>
+                {(["white", "black"] as const).map((side) => {
+                  const accuracy = phaseAccuracy[phase][side];
+                  return (
+                    <Table.Td key={side} ta="center">
+                      <Text size="sm" c={Number.isFinite(accuracy) ? undefined : "dimmed"}>
+                        {Number.isFinite(accuracy) ? `${accuracy.toFixed(1)}%` : "—"}
+                      </Text>
+                    </Table.Td>
+                  );
+                })}
+              </Table.Tr>
+            ))}
           </Table.Tbody>
         </Table>
       </Paper>
     );
   },
   (prev, next) =>
-    equal(prev.whiteAnnotations, next.whiteAnnotations) &&
-    equal(prev.blackAnnotations, next.blackAnnotations),
+    equal(prev.phaseAccuracy, next.phaseAccuracy) &&
+    equal(prev.whiteClassifications, next.whiteClassifications) &&
+    equal(prev.blackClassifications, next.blackClassifications),
 );
 
 function AccuracyCard({ side, cpl, accuracy }: { side: Side; cpl: number; accuracy: number }) {

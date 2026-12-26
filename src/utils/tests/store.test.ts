@@ -515,6 +515,7 @@ test("should handle addAnalysis", () => {
             ],
             novelty: false,
             is_sacrifice: false,
+            book_move: false,
         },
         {
             best: [
@@ -536,6 +537,7 @@ test("should handle addAnalysis", () => {
             ],
             novelty: false,
             is_sacrifice: false,
+            book_move: false,
         },
     ]);
 

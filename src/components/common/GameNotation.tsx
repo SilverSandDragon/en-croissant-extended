@@ -252,6 +252,7 @@ function NotationMove({
     <CompleteMoveCell
       targetRef={targetRef}
       annotations={node.annotations}
+      classification={node.classification}
       comment={node.comment}
       halfMoves={node.halfMoves}
       move={moveNotationType === "lan" ? makeLan(node) : node.san}

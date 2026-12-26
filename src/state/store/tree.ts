@@ -8,6 +8,8 @@ import { persist } from "zustand/middleware";
 import type { MoveAnalysis, Outcome, Score } from "@/bindings";
 import { ANNOTATION_INFO, type Annotation, isBasicAnnotation } from "@/utils/annotation";
 import { getPGN } from "@/utils/chess";
+import { getWinChance, normalizeScore } from "@/utils/score";
+import type { MoveClassification } from "@/utils/moveClassification";
 import { parseSanOrUci, positionFromFen } from "@/utils/chessops";
 import { isPrefix } from "@/utils/misc";
 import { playSound } from "@/utils/sound";
@@ -48,6 +50,7 @@ export interface TreeStoreState extends TreeState {
         mainline?: boolean;
         clock?: number;
         changeHeaders?: boolean;
+        liveGrade?: { beforeScore: Score; bestMove: boolean };
     }) => void;
 
     appendMove: (args: { payload: Move; clock?: number }) => void;
@@ -188,7 +191,7 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                 }),
             ),
 
-        makeMove: ({ payload, changePosition, mainline, clock, changeHeaders = true }) => {
+        makeMove: ({ payload, changePosition, mainline, clock, changeHeaders = true, liveGrade }) => {
             set(
                 produce((state) => {
                     if (typeof payload === "string") {
@@ -209,6 +212,10 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                         mainline,
                         clock,
                     });
+                    if (liveGrade && changePosition !== false) {
+                        const child = getNodeAtPath(state.root, state.position);
+                        if (child) child.liveGrade = liveGrade;
+                    }
                 }),
             );
         },
@@ -508,6 +515,13 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     const node = getNodeAtPath(state.root, state.position);
                     if (node) {
                         node.score = score;
+                        if (node.liveGrade) {
+                            const color = node.halfMoves % 2 === 1 ? "white" : "black";
+                            const before = getWinChance(normalizeScore(node.liveGrade.beforeScore.value, color));
+                            const after = getWinChance(normalizeScore(score.value, color));
+                            const loss = Math.max(0, before - after);
+                            node.classification = classifyLiveMove(loss, before, after, node.liveGrade.bestMove);
+                        }
                     }
                 }),
             ),
@@ -552,6 +566,21 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
 
     return createStore<TreeStoreState>()(stateCreator);
 };
+
+function classifyLiveMove(
+    loss: number,
+    before: number,
+    after: number,
+    bestMove: boolean,
+): MoveClassification {
+    if (bestMove) return "best";
+    if (before >= 80 && after <= 50) return "miss";
+    if (loss <= 1) return "excellent";
+    if (loss <= 5) return "good";
+    if (loss <= 10) return "inaccuracy";
+    if (loss <= 20) return "mistake";
+    return "blunder";
+}
 
 export function treeSnapshot({ root, headers, position, dirty }: TreeState): TreeState {
     return { root, headers, position, dirty, report: { inProgress: false } };

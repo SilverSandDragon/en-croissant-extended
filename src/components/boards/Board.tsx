@@ -58,6 +58,7 @@ import FideInfo from "../databases/FideInfo";
 import { updateCardPerformance } from "../files/opening";
 import { arrowColors } from "../panels/analysis/BestMoves";
 import AnnotationHint from "./AnnotationHint";
+import { MoveClassHint } from "@/components/common/MoveClassMarker";
 import { BoardBar } from "./BoardBar";
 import Clock from "./Clock";
 import EvalBar from "./EvalBar";
@@ -231,6 +232,12 @@ function Board({
       storeMakeMove({
         payload: move,
         clock: pos.turn === "white" ? whiteTime : blackTime,
+        liveGrade: currentNode.score
+          ? {
+              beforeScore: currentNode.score,
+              bestMove: arrows.get(0)?.[0]?.pv[0] === makeUci(move),
+            }
+          : undefined,
       });
       setPendingMove(null);
 
@@ -239,6 +246,24 @@ function Board({
       }
     }
   }
+
+  useHotkeys(
+    "space",
+    (event) => {
+      const topMove = arrows.get(0)?.[0]?.pv[0];
+      const move = topMove ? parseUci(topMove) : undefined;
+      if (!move || !pos?.isLegal(move)) return;
+      event.preventDefault();
+      void makeMove(move as NormalMove);
+    },
+    {
+      enabled: !viewOnly && !editingMode && !practicing && movable !== "none",
+      enableOnFormTags: false,
+      enableOnContentEditable: false,
+      preventDefault: true,
+    },
+    [arrows, pos, viewOnly, editingMode, practicing, movable, makeMove],
+  );
 
   let shapes: DrawShape[] = [];
   if (showArrows && evalOpen && arrows.size > 0 && pos) {
@@ -430,17 +455,25 @@ function Board({
             }}
             gap="sm"
           >
-            {showComments &&
-              currentNode.annotations.length > 0 &&
+            {((showComments && currentNode.annotations.length > 0) ||
+              currentNode.classification) &&
               currentNode.move &&
               square !== undefined && (
                 <Box pl="2.5rem" w="100%" h="100%" pos="absolute">
                   <Box pos="relative" w="100%" h="100%">
-                    <AnnotationHint
-                      orientation={orientation}
-                      square={square}
-                      annotation={currentNode.annotations[0]}
-                    />
+                    {currentNode.classification ? (
+                      <MoveClassHint
+                        classification={currentNode.classification}
+                        orientation={orientation}
+                        square={square}
+                      />
+                    ) : (
+                      <AnnotationHint
+                        orientation={orientation}
+                        square={square}
+                        annotation={currentNode.annotations[0]}
+                      />
+                    )}
                   </Box>
                 </Box>
               )}

@@ -1,11 +1,13 @@
-import { isNormal, parseUci } from "chessops";
+import { isNormal, makeUci, parseUci } from "chessops";
+import { normalizeMove } from "chessops/chess";
 import { moveEquals } from "chessops/util";
 import { makeFen } from "chessops/fen";
 import { makeSan } from "chessops/san";
 import type { MoveAnalysis } from "@/bindings";
 import { ANNOTATION_INFO, isBasicAnnotation } from "@/utils/annotation";
 import { positionFromFen } from "@/utils/chessops";
-import { getAnnotation } from "@/utils/score";
+import { getAnnotation, getWinChance, normalizeScore } from "@/utils/score";
+import type { MoveClassification } from "@/utils/moveClassification";
 import { createNode, type TreeNode, type TreeState } from "@/utils/treeReducer";
 
 type Analysis = readonly (MoveAnalysis | undefined)[];
@@ -32,7 +34,11 @@ export function applyAnalysis(state: TreeState, analysis: Analysis, options?: Re
         if (options?.mainlineFens && options.mainlineFens[ply] !== node.fen) break;
         const result = analysis[ply];
         const alreadyGraded = options?.streamed && hasGradingContext(options.streamed, ply);
-        if (ply >= start && result?.best.length && (!alreadyGraded || result.novelty)) {
+        if (
+            ply >= start &&
+            result?.best.length &&
+            (!alreadyGraded || result.novelty || result.book_move)
+        ) {
             const [position] = positionFromFen(node.fen);
             if (!position || position.isEnd()) break;
             state.dirty = true;
@@ -40,6 +46,15 @@ export function applyAnalysis(state: TreeState, analysis: Analysis, options?: Re
 
             if (!alreadyGraded && hasGradingContext(analysis, ply)) {
                 gradeMove(state.report, node, parent, analysis, ply, options?.showVariations);
+            }
+            if (ply > 0 && hasGradingContext(analysis, ply)) {
+                node.classification = classifyMove(
+                    node,
+                    parent,
+                    analysis[ply - 1]!.best,
+                    result,
+                    node.generatedGrade,
+                );
             }
             if (result.novelty && !state.report.manualNovelties?.[ply]) {
                 node.annotations.push("N");
@@ -51,6 +66,36 @@ export function applyAnalysis(state: TreeState, analysis: Analysis, options?: Re
         parent = node;
         node = node.children[0];
     }
+}
+
+function classifyMove(
+    node: TreeNode,
+    parent: TreeNode | undefined,
+    previousMoves: MoveAnalysis["best"],
+    result: MoveAnalysis,
+    grade?: TreeNode["generatedGrade"],
+): MoveClassification {
+    if (result.book_move) return "book";
+    if (grade === "!!") return "brilliant";
+    if (grade === "!") return "great";
+
+    const color = node.halfMoves % 2 === 1 ? "white" : "black";
+    if (!node.move || !parent || !previousMoves[0]) return "good";
+    const [position] = positionFromFen(parent.fen);
+    if (!position) return "good";
+    const playedMove = makeUci(normalizeMove(position, node.move));
+    const bestMove = previousMoves[0].uciMoves[0];
+    if (playedMove === bestMove) return "best";
+
+    const before = getWinChance(normalizeScore(previousMoves[0].score.value, color));
+    const after = getWinChance(normalizeScore(result.best[0].score.value, color));
+    const loss = Math.max(0, before - after);
+    if (before >= 80 && after <= 50) return "miss";
+    if (loss <= 1) return "excellent";
+    if (loss <= 5) return "good";
+    if (loss <= 10) return "inaccuracy";
+    if (loss <= 20) return "mistake";
+    return "blunder";
 }
 
 function hasGradingContext(results: Analysis, ply: number) {

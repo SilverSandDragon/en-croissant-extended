@@ -52,6 +52,8 @@
     "Board.Analysis.Logs": "Logs",
     "Board.Analysis.ManageEngines": "Manage Engines",
     "Board.Analysis.Middlegame": "Middlegame",
+    "Board.Analysis.Opening": "Opening",
+    "Board.Analysis.AccuracyByPhase": "Accuracy by phase",
     "Board.Analysis.MoveQuality": "Move quality",
     "Board.Analysis.NotAnalysed": "Not analysed",
     "Board.Analysis.RefDBRequired": "No reference database selected. Select one first in the databases page",

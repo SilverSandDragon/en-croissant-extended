@@ -457,6 +457,7 @@ pub struct MoveAnalysis {
     best: Vec<BestMoves>,
     novelty: bool,
     is_sacrifice: bool,
+    book_move: bool,
 }
 
 #[derive(Deserialize, Debug, Default, Type)]
@@ -631,20 +632,24 @@ async fn run_analysis(
             type_: "exact".to_string(),
         };
 
-        if options.annotate_novelties && !novelty_found {
-            if let Some(reference) = options.reference_db.clone() {
-                analysis.novelty = !is_position_in_db(
-                    reference,
-                    GameQuery::new().position(query.clone()).clone(),
-                    state.clone(),
-                )
-                .await?;
+        if let Some(reference) = options.reference_db.clone() {
+            let position_in_reference = is_position_in_db(
+                reference,
+                GameQuery::new().position(query).clone(),
+                state.clone(),
+            )
+            .await?;
+            // The root is a position, not a played move. Every later entry is
+            // the position reached by the move at that ply.
+            analysis.book_move = i > 0 && position_in_reference;
+            if options.annotate_novelties && !novelty_found {
+                analysis.novelty = !position_in_reference;
                 if analysis.novelty {
                     novelty_found = true;
                 }
-            } else {
-                return Err(Error::MissingReferenceDatabase);
             }
+        } else if options.annotate_novelties && !novelty_found {
+            return Err(Error::MissingReferenceDatabase);
         }
     }
     update_progress(&state.progress_state, &app, id.clone(), 100.0, true)?;
