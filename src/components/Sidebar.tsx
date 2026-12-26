@@ -3,6 +3,7 @@ import { AppShellSection, Stack, Tooltip } from "@mantine/core";
 import {
   type Icon,
   IconChess,
+  IconChartBar,
   IconCpu,
   IconDatabase,
   IconFiles,
@@ -47,13 +48,14 @@ const linksdata = [
     url: "/databases",
   },
   { icon: IconCpu, label: "Engines", url: "/engines" },
+  { icon: IconChartBar, label: "Advanced Stats", url: "/advanced-stats" },
 ];
 
 export function SideBar() {
   const { t } = useTranslation();
 
   const links = linksdata.map((link) => (
-    <NavbarLink {...link} label={t(`SideBar.${link.label}`)} key={link.label} />
+    <NavbarLink {...link} label={link.url === "/advanced-stats" ? "Advanced stats" : t(`SideBar.${link.label}`)} key={link.label} />
   ));
 
   return (
