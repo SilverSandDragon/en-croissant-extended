@@ -162,6 +162,46 @@ pub struct BestMoves {
     nps: u32,
 }
 
+/// Analyze every position in one game's main line using a fresh UCI process.
+/// This deliberately does not use or mutate the regular analysis engine pool.
+pub async fn review_positions(
+    engine_path: PathBuf,
+    fen: String,
+    moves: Vec<String>,
+    depth: u32,
+) -> Result<Vec<BestMoves>, Error> {
+    if depth == 0 {
+        return Err(Error::NoMovesFound);
+    }
+    let mut engine = BaseEngine::spawn(engine_path).await?;
+    engine.init_uci().await?;
+    let mut reader = engine.take_reader().ok_or(Error::EngineDisconnected)?;
+    let mut results = Vec::with_capacity(moves.len() + 1);
+    for ply in 0..=moves.len() {
+        let line = &moves[..ply];
+        engine.set_position(&fen, line).await?;
+        engine.go(&GoMode::Depth(depth)).await?;
+        let mut best: Option<BestMoves> = None;
+        loop {
+            let Some(message) = reader.next_line().await? else { return Err(Error::EngineDisconnected) };
+            match parse_one(&message) {
+                UciMessage::Info(attrs) => {
+                    if let Ok(candidate) = parse_uci_attrs(attrs, &fen.parse()?, line) {
+                        if candidate.multipv == 1 && candidate.depth >= best.as_ref().map_or(0, |b| b.depth) {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+                UciMessage::BestMove { .. } => break,
+                _ => {}
+            }
+        }
+        results.push(best.ok_or(Error::NoMovesFound)?);
+    }
+    engine.quit().await?;
+    Ok(results)
+}
+
 #[derive(Serialize, Debug, Clone, Type, Event)]
 #[serde(rename_all = "camelCase")]
 pub struct BestMovesPayload {

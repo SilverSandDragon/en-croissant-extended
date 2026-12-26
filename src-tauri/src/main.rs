@@ -4,6 +4,7 @@
 )]
 
 mod chess;
+mod advanced_stats;
 mod db;
 mod engine;
 mod error;

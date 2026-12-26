@@ -21,3 +21,11 @@ This page maps the extended move review features to their main implementation fi
 ## When extending these features
 
 Keep classification labels, symbols, and colors in `moveClassification.ts` so the board and report stay consistent. For phase-based report metrics, use `getGamePhases` from `phase.ts` instead of adding a second phase detector. Keep report presentation in `ReportPanel.tsx` and calculations in `getGameStats`.
+
+## Bulk review foundation (Stage 1)
+
+- `src-tauri/src/advanced_stats.rs` owns schema version 1 for the separate SQLite review store. It keeps run configuration, source game fingerprints/status, and per-ply evaluation records outside the user's game database.
+- `open_stats_database` creates or migrates the initial tables. `save_completed_game` writes a game's completion record and all its ply evaluations in one transaction.
+- `src-tauri/src/chess.rs::review_positions` launches a fresh UCI process for one main line and analyzes each position at the requested depth. It does not borrow or mutate the regular analysis engine pool.
+- Stage 1's review primitive accepts a starting FEN and UCI move sequence. PGN extraction, app command/UI wiring, batch resume controls, aggregation rules, and progress reporting are later stages. The current persistence test verifies schema creation and transactional game/ply storage; it does not launch a real engine binary.
+- Review runs record engine path/name/options, budget kind/value, and rules version so results can be interpreted and invalidated deliberately when rules change.
