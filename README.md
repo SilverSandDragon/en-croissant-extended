@@ -21,6 +21,15 @@
 </div>
 
 En-Croissant is an open-source, cross-platform chess GUI that aims to be powerful, customizable and easy to use.
+En-Croissant-Extended aims to add the chess.com analysis features to En-Croissant.
+Current added features:
+-Game review like chess.com
+-Spacebar to autoplay best live engine move
+-Seperate opening, middlegame and endgame accuracy
+Planned features:
+-Move explanation
+-Advanced stats tab
+-bulk game analysis
 
 ## Features
 
