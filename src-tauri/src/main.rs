@@ -22,6 +22,7 @@ mod sound;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU8;
 
 use chess::{BestMovesPayload, EngineProcess};
 use dashmap::DashMap;
@@ -85,6 +86,7 @@ pub struct AppState {
 
     engine_processes: DashMap<(String, String), Arc<tokio::sync::Mutex<EngineProcess>>>,
     analysis_cancellations: DashMap<String, tokio::sync::oneshot::Sender<()>>,
+    pub review_jobs: DashMap<String, Arc<AtomicU8>>,
     auth: AuthState,
     game_manager: GameManager,
     progress_state: ProgressStore,
@@ -129,6 +131,9 @@ fn main() {
             vision::recognize_chess_image,
             get_best_moves,
             analyze_game,
+            advanced_stats::review_single_game,
+            advanced_stats::review_game_batch,
+            advanced_stats::set_review_job_state,
             cancel_analysis,
             stop_engine,
             kill_engine,

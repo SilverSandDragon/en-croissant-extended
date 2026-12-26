@@ -7,6 +7,7 @@ import {
   Group,
   NavLink,
   Paper,
+  Progress,
   SegmentedControl,
   SimpleGrid,
   Stack,
@@ -17,7 +18,17 @@ import {
 import { AreaChart } from "@mantine/charts";
 import { ActionIcon, Tooltip } from "@mantine/core";
 import { IconBook2, IconRefresh, IconStar, IconStarFilled } from "@tabler/icons-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { appDataDir, join } from "@tauri-apps/api/path";
+import { makeUci } from "chessops";
+import { parsePgn } from "chessops/pgn";
+import { parseSan } from "chessops/san";
+import { positionFromFen } from "@/utils/chessops";
+import { useAtomValue } from "jotai";
+import { enginesAtom } from "@/state/atoms";
+import { query_games } from "@/utils/db";
 import useSWR from "swr";
 import { getDatabases, type SuccessDatabaseInfo } from "@/utils/db";
 
@@ -45,6 +56,7 @@ const rows: Record<string, { heading: string; stats: string[] }[]> = {
 };
 
 const trend = Array.from({ length: 20 }, (_, i) => ({ day: `Game ${i + 1}`, rating: 1190 + Math.round(55 * Math.sin(i / 3) + i * 4) }));
+type ReviewGame = { id: number; fingerprint: string; fen: string; moves: string[]; result: string };
 
 export default function AdvancedStatsPage() {
   const [selected, setSelected] = useState("overview");
@@ -58,6 +70,92 @@ export default function AdvancedStatsPage() {
     if (!exists) setDatabaseFile(usableDatabases.find((db) => db.file === favorite)?.file ?? usableDatabases[0].file);
   }, [usableDatabases, favorite, databaseFile]);
   const database = usableDatabases.find((db) => db.file === databaseFile);
+  const engines = useAtomValue(enginesAtom) ?? [];
+  const engine = engines.find((item) => item.type === "local" && item.enabled !== false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number; state: string; currentGame?: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failedGames, setFailedGames] = useState<ReviewGame[]>([]);
+  const statsPathRef = useRef<string | null>(null);
+  const progressOffsetRef = useRef(0);
+  const progressTotalRef = useRef(0);
+  const cancelRequested = useRef(false);
+  useEffect(() => {
+    const unlisten = listen<{jobId:string;done:number;total:number;state:string;currentGame?:number}>("advanced-stats-progress", (event) => {
+      if (event.payload.jobId === jobId) {
+        setProgress({...event.payload, done:progressOffsetRef.current + event.payload.done, total:progressTotalRef.current || event.payload.total});
+      }
+    });
+    return () => { void unlisten.then((off) => off()); };
+  }, [jobId]);
+  async function runBatch() {
+    if (!database || !engine || engine.type !== "local") return;
+    cancelRequested.current = false; setBusy(true); setProgress({done:0,total:database.game_count,state:"preparing"});
+    try {
+      const statsPath = await join(await appDataDir(), "advanced-stats.sqlite");
+      statsPathRef.current = statsPath;
+      setFailedGames([]);
+      let completed = 0;
+      const chunkSize = 20;
+      for (let page=1; page<=Math.ceil(database.game_count/chunkSize); page++) {
+        const result = await query_games(database.file, { options:{page,pageSize:chunkSize,sort:"id",direction:"asc",skipCount:false} });
+        const games: ReviewGame[] = result.data.flatMap((game) => {
+          try {
+            const parsed = parsePgn(game.moves)[0];
+            if (!parsed) return [];
+            const [position] = positionFromFen(game.fen);
+            if (!position) return [];
+            const moves: string[] = [];
+            for (const node of parsed.moves.mainline()) {
+              const move = parseSan(position, node.san!);
+              if (!move) continue;
+              moves.push(makeUci(move));
+              position.play(move);
+            }
+            return [{ id:game.id, fingerprint:`${game.id}:${game.fen}:${game.moves}`, fen:game.fen, moves, result:game.result }];
+          } catch { return []; }
+        });
+        if (games.length === 0) { completed += result.data.length; continue; }
+        const chunkId = `${crypto.randomUUID()}-${page}`;
+        setJobId(chunkId);
+        progressOffsetRef.current = completed;
+        progressTotalRef.current = database.game_count;
+        const failedIds = await invoke<number[]>("review_game_batch", {jobId:chunkId,enginePath:engine.path,statsPath,sourceDatabase:database.file,games,depth:10});
+        if (failedIds.length) setFailedGames((previous) => [...previous, ...games.filter((game) => failedIds.includes(game.id) && !previous.some((item) => item.id === game.id))]);
+        completed += result.data.length;
+        setProgress({done:completed,total:database.game_count,state:"running"});
+        if (cancelRequested.current) break;
+        if (result.data.length < chunkSize) break;
+      }
+      setProgress({done:completed,total:database.game_count,state:cancelRequested.current ? "cancelled" : "complete"}); setBusy(false);
+    } catch (error) { setBusy(false); setProgress((p) => p ? {...p,state:"failed",error:String(error)} : null); }
+  }
+  async function retryFailed() {
+    if (!database || !engine || engine.type !== "local" || busy || failedGames.length === 0) return;
+    const statsPath = statsPathRef.current ?? await join(await appDataDir(), "advanced-stats.sqlite");
+    setBusy(true); cancelRequested.current = false;
+    const retryList = [...failedGames];
+    setProgress({done:0,total:retryList.length,state:"retrying"});
+    let remaining = retryList;
+    try {
+      for (let offset=0; offset<retryList.length; offset+=20) {
+        if (cancelRequested.current) break;
+        const games = retryList.slice(offset, offset+20);
+        const chunkId = `${crypto.randomUUID()}-retry-${offset}`;
+        setJobId(chunkId);
+        progressOffsetRef.current = offset;
+        progressTotalRef.current = retryList.length;
+        const failedIds = await invoke<number[]>("review_game_batch", {jobId:chunkId,enginePath:engine.path,statsPath,sourceDatabase:database.file,games,depth:10});
+        const failed = games.filter((game) => failedIds.includes(game.id));
+        remaining = [...remaining.filter((game) => !games.some((item) => item.id === game.id)), ...failed];
+        setFailedGames(remaining);
+        setProgress({done:Math.min(offset+games.length,retryList.length),total:retryList.length,state:"retrying"});
+      }
+      setProgress({done:retryList.length-remaining.length,total:retryList.length,state:cancelRequested.current ? "cancelled" : "complete"});
+    } catch (error) { setProgress((p) => p ? {...p,state:"failed",error:String(error)} : null); }
+    finally { setBusy(false); }
+  }
+  async function controlJob(action: "pause" | "resume" | "cancel") { if (jobId) { await invoke("set_review_job_state", {jobId,stateName:action}); if(action === "cancel") cancelRequested.current = true; if(action !== "cancel") setProgress((p) => p ? {...p,state:action === "pause" ? "paused" : "running"} : p); } }
   const chooseFavorite = (file: string) => { setFavorite(file); localStorage.setItem("advanced-stats-favorite-db", file); };
   const current = categories.find((category) => category.id === selected)!;
   const sections = selected === "overview" ? categories.slice(1).map((category) => ({ heading: category.label, stats: rows[category.id]?.[0]?.stats ?? ["Brilliant moves"] })) : rows[selected];
@@ -75,6 +173,13 @@ export default function AdvancedStatsPage() {
           {database && <Text size="sm" c="dimmed">{database.game_count.toLocaleString()} games</Text>}
         </Group>
         {database && <Group gap="xs"><Badge variant="light" color="green">Wins —</Badge><Badge variant="light" color="gray">Draws —</Badge><Badge variant="light" color="red">Losses —</Badge><Text size="xs" c="dimmed">W/D/L totals will be calculated when game review data is connected.</Text></Group>}
+        <Group>
+          <Button disabled={!database || !engine || busy} onClick={() => void runBatch()}>Analyze all games</Button>
+          {failedGames.length > 0 && <Button variant="light" disabled={!database || !engine || busy} onClick={() => void retryFailed()}>Retry failed ({failedGames.length})</Button>}
+          {busy && <><Button variant="default" onClick={() => void controlJob(progress?.state === "paused" ? "resume" : "pause")}>{progress?.state === "paused" ? "Resume" : "Pause"}</Button><Button color="red" variant="light" onClick={() => void controlJob("cancel")}>Cancel</Button></>}
+          {progress && <Text size="sm">{progress.state}: {progress.done}/{progress.total}{progress.currentGame ? ` · game ${progress.currentGame}` : ""}{"error" in progress ? ` · ${progress.error}` : ""}</Text>}
+        </Group>
+        {progress && <Progress value={progress.total ? Math.min(100, (progress.done / progress.total) * 100) : 0} size="sm" aria-label="Game analysis progress" />}
         <Group justify="space-between">
           <Title order={2}>{selected === "overview" ? "Advanced Stats" : <>{current.icon} {current.label}</>}</Title>
           {current.rating !== undefined && <Group gap="xs"><Text fw={700} size="xl">{current.rating}</Text><Text c="green">↑ {current.delta}</Text></Group>}
