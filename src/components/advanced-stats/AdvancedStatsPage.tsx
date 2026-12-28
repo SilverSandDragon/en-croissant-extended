@@ -163,6 +163,93 @@ type AdvancedStatsSummary = {
   dailyTrend: DailySummaryPoint[];
 };
 
+type TacticalMotif =
+  | "checkmate"
+  | "fork"
+  | "pin"
+  | "discovery"
+  | "free_piece"
+  | "removes_defender"
+  | "trapped_piece"
+  | "other_tactic";
+
+type MotifStatsRow = {
+  motif: TacticalMotif;
+  found: number;
+  missed: number;
+  allowed: number;
+  opportunities: number;
+  conversionPct: number | null;
+  whiteFound: number;
+  whiteMissed: number;
+  whiteAllowed: number;
+  blackFound: number;
+  blackMissed: number;
+  blackAllowed: number;
+};
+
+type TacticsSummary = {
+  sourceDatabase: string;
+  statsPath: string;
+  tacticsRulesVersion: number;
+  startDate: string | null;
+  endDate: string | null;
+  analyzedGames: number;
+  totalReviewedGames: number;
+  pendingGames: number;
+  totalFound: number;
+  totalMissed: number;
+  totalAllowed: number;
+  overallConversionPct: number | null;
+  motifs: MotifStatsRow[];
+};
+
+const MOTIF_META: Record<TacticalMotif, { label: string; description: string }> = {
+  checkmate: {
+    label: "Checkmates",
+    description: "Immediate checkmate delivered (or missed/allowed) compared with the engine best move.",
+  },
+  discovery: {
+    label: "Discoveries",
+    description: "Vacating a square uncovers a friendly slider attack onto a king, higher-value, or undefended piece.",
+  },
+  fork: {
+    label: "Forks",
+    description: "A safe piece newly attacks two or more royal, higher-value, or undefended enemy pieces.",
+  },
+  free_piece: {
+    label: "Free pieces",
+    description: "Captures an undefended non-pawn piece (or wins material >= +2 even after recapture).",
+  },
+  other_tactic: {
+    label: "Other tactics",
+    description: "Large tactical eval swings (>= 200 cp / >= 18% win chance or mate) without a simpler geometric motif.",
+  },
+  pin: {
+    label: "Pins",
+    description: "Creates a new absolute pin (to the king) or valuable relative pin with a safe slider.",
+  },
+  removes_defender: {
+    label: "Removes defender",
+    description: "Captures the defender of another attacked enemy piece, leaving that piece newly hanging.",
+  },
+  trapped_piece: {
+    label: "Trapped pieces",
+    description: "Attacks a non-pawn enemy piece that has no safe legal escape square remaining.",
+  },
+};
+
+const TACTIC_DISPLAY_ORDER: TacticalMotif[] = [
+  "checkmate",
+  "discovery",
+  "fork",
+  "free_piece",
+  "other_tactic",
+  "pin",
+  "removes_defender",
+  "trapped_piece",
+];
+
 type ReviewGame = {
   id: number;
   fingerprint: string;
@@ -201,18 +288,8 @@ const plannedSections: Record<
   tactics: [
     {
       heading: "Tactics Stats",
-      stats: [
-        "Brilliant sacrifices",
-        "Checkmates",
-        "Discoveries",
-        "Forks",
-        "Free pieces",
-        "Other tactics",
-        "Pins",
-        "Removes defender",
-        "Trapped pieces",
-      ],
-      note: "Planned for Stage 4 tactical motif detectors.",
+      stats: ["Brilliant sacrifices"],
+      note: "Planned for Stage 5 (requires MultiPV=2 sacrifice verification).",
     },
   ],
   strategy: [
@@ -459,6 +536,12 @@ function LivePhaseRow({ label, split }: { label: string; split: SplitMetrics }) 
 export default function AdvancedStatsPage() {
   const [selected, setSelected] = useState<CategoryId>("overview");
   const [chartMode, setChartMode] = useState<"combined" | "sides">("combined");
+  const [tacticsMode, setTacticsMode] = useState<"found" | "allowed">("found");
+  const [tacticsSummary, setTacticsSummary] = useState<TacticsSummary | null>(null);
+  const [tacticsLoading, setTacticsLoading] = useState(false);
+  const [tacticsComputing, setTacticsComputing] = useState(false);
+  const [tacticsError, setTacticsError] = useState<string | null>(null);
+  const tacticsRequestSeq = useRef(0);
   const [timeframe, setTimeframe] = useState<TimeframeKey>(() => {
     const saved = localStorage.getItem("advanced-stats-timeframe");
     if (saved && TIMEFRAME_OPTIONS.some((opt) => opt.value === saved)) {
@@ -560,6 +643,72 @@ export default function AdvancedStatsPage() {
   useEffect(() => {
     void refreshSummary(database?.file);
   }, [database?.file, engine, refreshSummary]);
+
+  const refreshTacticsSummary = useCallback(
+    async (dbFile: string | undefined = database?.file) => {
+      if (!dbFile) {
+        setTacticsSummary(null);
+        setTacticsError(null);
+        return;
+      }
+      const seq = ++tacticsRequestSeq.current;
+      setTacticsLoading(true);
+      setTacticsError(null);
+      try {
+        const statsPath = await getStatsPath();
+        const enginePath = engine && engine.type === "local" ? engine.path : null;
+        const result = await invoke<TacticsSummary>("get_tactics_summary", {
+          sourceDatabase: dbFile,
+          statsPath,
+          enginePath,
+          depth: enginePath ? REVIEW_DEPTH : null,
+          startDate,
+          endDate,
+        });
+        if (seq === tacticsRequestSeq.current) {
+          setTacticsSummary(result);
+        }
+      } catch (error) {
+        if (seq === tacticsRequestSeq.current) {
+          setTacticsError(String(error));
+        }
+      } finally {
+        if (seq === tacticsRequestSeq.current) {
+          setTacticsLoading(false);
+        }
+      }
+    },
+    [database?.file, engine, getStatsPath, startDate, endDate],
+  );
+
+  useEffect(() => {
+    if (selected === "tactics" || selected === "overview") {
+      void refreshTacticsSummary(database?.file);
+    }
+  }, [selected, database?.file, engine, refreshTacticsSummary]);
+
+  async function computeTactics() {
+    if (!database) return;
+    setTacticsComputing(true);
+    setTacticsError(null);
+    try {
+      const statsPath = await getStatsPath();
+      const enginePath = engine && engine.type === "local" ? engine.path : null;
+      const result = await invoke<TacticsSummary>("compute_tactics_stats", {
+        sourceDatabase: database.file,
+        statsPath,
+        enginePath,
+        depth: enginePath ? REVIEW_DEPTH : null,
+        startDate,
+        endDate,
+      });
+      setTacticsSummary(result);
+    } catch (error) {
+      setTacticsError(String(error));
+    } finally {
+      setTacticsComputing(false);
+    }
+  }
 
   useEffect(() => {
     const unlisten = listen<{
@@ -981,6 +1130,7 @@ export default function AdvancedStatsPage() {
                 onClick={() => {
                   void mutate();
                   void refreshSummary(database?.file);
+                  void refreshTacticsSummary(database?.file);
                 }}
                 aria-label="Refresh databases and stats"
               >
@@ -1261,14 +1411,230 @@ export default function AdvancedStatsPage() {
               </Stack>
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
-                Stage 3 populates real database W/D/L, overall accuracy/ACPL, and opening /
-                middlegame / endgame accuracy. Tactical themes, strategy indicators, brilliant-move
-                heuristics, opening-book stats, and rating estimates are planned for later stages.
+                Stages 3–4 populate real database W/D/L, overall accuracy/ACPL, opening /
+                middlegame / endgame accuracy, and heuristic tactical motifs (Found / Missed /
+                Allowed). Strategy indicators, brilliant-move heuristics, opening-book stats, and
+                rating estimates are planned for later stages.
               </Alert>
             </Stack>
           )}
 
-          {selected !== "overview" && (
+          {selected === "tactics" && (
+            <Stack gap="md">
+              <Card withBorder p="sm">
+                <Group justify="space-between" wrap="wrap" gap="sm">
+                  <Stack gap={2}>
+                    <Group gap="xs">
+                      <Badge
+                        color={
+                          !tacticsSummary || tacticsSummary.analyzedGames === 0
+                            ? "gray"
+                            : tacticsSummary.pendingGames > 0
+                              ? "blue"
+                              : "green"
+                        }
+                        variant="light"
+                      >
+                        {!tacticsSummary || tacticsSummary.analyzedGames === 0
+                          ? "Not calculated yet"
+                          : tacticsSummary.pendingGames > 0
+                            ? `${tacticsSummary.pendingGames.toLocaleString()} pending`
+                            : "Up to date"}
+                      </Badge>
+                      <Badge variant="outline" size="xs">
+                        Tactics v{tacticsSummary?.tacticsRulesVersion ?? 1}
+                      </Badge>
+                      <Badge variant="outline" size="xs">
+                        Heuristic estimate
+                      </Badge>
+                    </Group>
+                    <Text size="xs" c="dimmed">
+                      {tacticsSummary
+                        ? `${tacticsSummary.analyzedGames.toLocaleString()} / ${tacticsSummary.totalReviewedGames.toLocaleString()} reviewed games scanned (no Stockfish re-run required).`
+                        : "Runs pure position detectors over saved engine evaluations."}
+                    </Text>
+                  </Stack>
+                  <Button
+                    size="xs"
+                    loading={tacticsComputing || tacticsLoading}
+                    disabled={!database || !tacticsSummary || tacticsSummary.totalReviewedGames === 0}
+                    onClick={() => void computeTactics()}
+                  >
+                    {tacticsSummary && tacticsSummary.pendingGames > 0
+                      ? `Calculate tactics (${tacticsSummary.pendingGames.toLocaleString()})`
+                      : "Recalculate tactics"}
+                  </Button>
+                </Group>
+              </Card>
+
+              {tacticsError && (
+                <Alert icon={<IconAlertCircle size={16} />} color="red" variant="light">
+                  Failed to load tactics stats: {tacticsError}
+                </Alert>
+              )}
+
+              {tacticsSummary && tacticsSummary.analyzedGames > 0 && (
+                <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+                  <Card withBorder p="sm">
+                    <Stack gap={2}>
+                      <Text size="sm" fw={600}>
+                        Conversion Rate
+                      </Text>
+                      <Text size="xl" fw={700} c="cyan.3">
+                        {fmtAccuracy(tacticsSummary.overallConversionPct)}
+                      </Text>
+                      <Text size="xs" c="dimmed">
+                        {tacticsSummary.totalFound.toLocaleString()} found /{" "}
+                        {(tacticsSummary.totalFound + tacticsSummary.totalMissed).toLocaleString()}{" "}
+                        opportunities
+                      </Text>
+                    </Stack>
+                  </Card>
+                  <Card withBorder p="sm">
+                    <Stack gap={2}>
+                      <Text size="sm" fw={600}>
+                        Missed Tactics
+                      </Text>
+                      <Text size="xl" fw={700}>
+                        {tacticsSummary.totalMissed.toLocaleString()}
+                      </Text>
+                      <Text size="xs" c="dimmed">
+                        Engine found a better tactical line in {activeTimeframeLabel.toLowerCase()}
+                      </Text>
+                    </Stack>
+                  </Card>
+                  <Card withBorder p="sm">
+                    <Stack gap={2}>
+                      <Text size="sm" fw={600}>
+                        Allowed Tactics
+                      </Text>
+                      <Text size="xl" fw={700}>
+                        {tacticsSummary.totalAllowed.toLocaleString()}
+                      </Text>
+                      <Text size="xs" c="dimmed">
+                        Opponent tactical replies created by blunders
+                      </Text>
+                    </Stack>
+                  </Card>
+                </SimpleGrid>
+              )}
+
+              <Group justify="space-between" wrap="wrap" gap="xs">
+                <Title order={4}>Tactics Stats</Title>
+                <SegmentedControl
+                  size="xs"
+                  value={tacticsMode}
+                  onChange={(value) => setTacticsMode(value as "found" | "allowed")}
+                  data={[
+                    { value: "found", label: "Found" },
+                    { value: "allowed", label: "Allowed" },
+                  ]}
+                />
+              </Group>
+
+              <Paper withBorder>
+                <Table highlightOnHover>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>Motif</Table.Th>
+                      <Table.Th w={90}>Status</Table.Th>
+                      <Table.Th w={140}>
+                        {tacticsMode === "found" ? "Conversion" : "Allowed"}
+                      </Table.Th>
+                      <Table.Th w={90}>Details</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {TACTIC_DISPLAY_ORDER.map((motifKey) => {
+                      const meta = MOTIF_META[motifKey];
+                      const row = tacticsSummary?.motifs.find((m) => m.motif === motifKey);
+                      const hasData =
+                        row !== undefined &&
+                        (tacticsMode === "found" ? row.opportunities > 0 : row.allowed > 0);
+                      return (
+                        <Table.Tr key={motifKey}>
+                          <Table.Td fw={500}>{meta.label}</Table.Td>
+                          <Table.Td>
+                            <Badge
+                              size="xs"
+                              color={hasData ? "green" : "gray"}
+                              variant="light"
+                            >
+                              {hasData ? "Est." : "—"}
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td c={hasData ? "cyan.3" : "dimmed"} fw={600}>
+                            {tacticsMode === "found"
+                              ? row && row.opportunities > 0
+                                ? `${fmtAccuracy(row.conversionPct)} (${row.found}/${row.opportunities})`
+                                : "—"
+                              : row && row.allowed > 0
+                                ? row.allowed.toLocaleString()
+                                : row
+                                  ? "0"
+                                  : "—"}
+                          </Table.Td>
+                          <Table.Td>
+                            <Accordion variant="default">
+                              <Accordion.Item value={motifKey}>
+                                <Accordion.Control aria-label={`Details for ${meta.label}`} />
+                                <Accordion.Panel>
+                                  <Stack gap={4}>
+                                    <Text size="xs">{meta.description}</Text>
+                                    {row && (
+                                      <>
+                                        <Text size="xs" c="dimmed">
+                                          White: {row.whiteFound} found · {row.whiteMissed} missed ·{" "}
+                                          {row.whiteAllowed} allowed
+                                        </Text>
+                                        <Text size="xs" c="dimmed">
+                                          Black: {row.blackFound} found · {row.blackMissed} missed ·{" "}
+                                          {row.blackAllowed} allowed
+                                        </Text>
+                                      </>
+                                    )}
+                                  </Stack>
+                                </Accordion.Panel>
+                              </Accordion.Item>
+                            </Accordion>
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                    <Table.Tr>
+                      <Table.Td c="dimmed">Brilliant sacrifices</Table.Td>
+                      <Table.Td>
+                        <Badge size="xs" color="gray" variant="light">
+                          Planned
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td c="dimmed">—</Table.Td>
+                      <Table.Td>
+                        <Accordion variant="default">
+                          <Accordion.Item value="brilliant_sacrifices">
+                            <Accordion.Control aria-label="Details for Brilliant sacrifices" />
+                            <Accordion.Panel>
+                              <Text size="xs" c="dimmed">
+                                Planned for Stage 5 (requires MultiPV=2 sacrifice verification).
+                              </Text>
+                            </Accordion.Panel>
+                          </Accordion.Item>
+                        </Accordion>
+                      </Table.Td>
+                    </Table.Tr>
+                  </Table.Tbody>
+                </Table>
+              </Paper>
+
+              <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
+                Tactical motifs are deterministic heuristic estimates computed from saved Stockfish
+                evaluations and best moves (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 1}`).
+                Found conversion = found / (found + missed).
+              </Alert>
+            </Stack>
+          )}
+
+          {selected !== "overview" && selected !== "tactics" && (
             <Stack gap="md">
               {(selected === "openings" || selected === "endgames") && (
                 <Card withBorder p="sm">
@@ -1318,9 +1684,6 @@ export default function AdvancedStatsPage() {
                 <Stack key={section.heading} gap="xs">
                   <Group justify="space-between">
                     <Title order={4}>{section.heading}</Title>
-                    {selected === "tactics" && (
-                      <SegmentedControl size="xs" data={["Found", "Allowed"]} disabled />
-                    )}
                     {selected === "strategy" && (
                       <SegmentedControl
                         size="xs"

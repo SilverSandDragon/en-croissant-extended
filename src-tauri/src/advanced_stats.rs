@@ -3,6 +3,10 @@ use crate::advanced_stats_metrics::{
     aggregate_reviewed_games, build_ply_fens, AdvancedStatsSummary, DatabaseWdl, GameEvalRecord,
     PlyEvalRecord, METRICS_RULES_VERSION, REVIEW_RULES_VERSION, SCORE_PERSPECTIVE,
 };
+use crate::advanced_stats_tactics::{
+    aggregate_tactic_counts, analyze_game_tactics, TacticsPlyInput, TacticsSummary,
+    TACTICS_RULES_VERSION,
+};
 use crate::chess::{review_positions, BestMoves};
 use crate::db::{get_database_game_dates, GameDateResult};
 use crate::AppState;
@@ -188,6 +192,31 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
            PRIMARY KEY(source_database, game_id, game_fingerprint, run_id)
          );
+         CREATE TABLE IF NOT EXISTS tactics_events (
+           source_database TEXT NOT NULL,
+           game_id INTEGER NOT NULL,
+           game_fingerprint TEXT NOT NULL,
+           run_id INTEGER NOT NULL REFERENCES review_runs(id),
+           ply INTEGER NOT NULL,
+           rules_version INTEGER NOT NULL,
+           mover TEXT NOT NULL CHECK (mover IN ('white','black')),
+           motif TEXT NOT NULL,
+           outcome TEXT NOT NULL CHECK (outcome IN ('found','missed','allowed')),
+           cp_swing INTEGER,
+           uci TEXT NOT NULL,
+           PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, ply, rules_version, motif, outcome)
+         );
+         CREATE INDEX IF NOT EXISTS tactics_events_lookup
+           ON tactics_events(source_database, rules_version, game_id);
+         CREATE TABLE IF NOT EXISTS tactics_analyzed_games (
+           source_database TEXT NOT NULL,
+           game_id INTEGER NOT NULL,
+           game_fingerprint TEXT NOT NULL,
+           run_id INTEGER NOT NULL REFERENCES review_runs(id),
+           rules_version INTEGER NOT NULL,
+           computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, rules_version)
+         );
          COMMIT;",
     )?;
     // Upgrade Stage 1/2 databases transparently before writing metadata.
@@ -216,6 +245,11 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
         "INSERT INTO stats_meta(key, value) VALUES ('score_perspective', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [SCORE_PERSPECTIVE],
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('tactics_rules_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [TACTICS_RULES_VERSION.to_string()],
     )?;
     Ok(connection)
 }
@@ -997,6 +1031,426 @@ pub fn build_summary_from_db(
     })
 }
 
+fn collect_latest_reviewed_games(
+    connection: &Connection,
+    source_database: &str,
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+) -> Result<HashMap<i64, LatestGameRow>> {
+    let mut latest: HashMap<i64, LatestGameRow> = HashMap::new();
+    let mut stmt = connection.prepare(
+        "SELECT g.game_id, g.game_fingerprint, g.run_id, g.result, g.reviewed_at,
+                r.engine_path, r.budget_kind, r.budget_value, r.rules_version, r.score_perspective
+         FROM reviewed_games g
+         JOIN review_runs r ON r.id = g.run_id
+         WHERE g.source_database = ?1 AND g.status = 'complete'
+         ORDER BY g.game_id ASC, g.run_id DESC",
+    )?;
+    let rows = stmt.query_map([source_database], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            game_id,
+            game_fingerprint,
+            run_id,
+            result,
+            reviewed_at,
+            engine_path,
+            budget_kind,
+            budget_value,
+            rules_version,
+            score_perspective,
+        ) = row?;
+        if latest.contains_key(&game_id) {
+            continue;
+        }
+        if rules_version != REVIEW_RULES_VERSION || score_perspective != SCORE_PERSPECTIVE {
+            continue;
+        }
+        if let Some(expected_engine) = engine_path_filter {
+            if engine_path != expected_engine {
+                continue;
+            }
+        }
+        if let Some(expected_depth) = depth_filter {
+            if budget_kind != "depth" || budget_value != expected_depth as i64 {
+                continue;
+            }
+        }
+        latest.insert(
+            game_id,
+            LatestGameRow {
+                game_id,
+                game_fingerprint,
+                run_id,
+                result,
+                reviewed_at,
+                engine_path,
+                budget_kind,
+                budget_value: budget_value.max(0) as u32,
+            },
+        );
+    }
+    Ok(latest)
+}
+
+pub fn compute_missing_tactics_in_db(
+    connection: &mut Connection,
+    source_database: &str,
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+) -> Result<u32> {
+    let latest = collect_latest_reviewed_games(
+        connection,
+        source_database,
+        engine_path_filter,
+        depth_filter,
+    )?;
+    if latest.is_empty() {
+        return Ok(0);
+    }
+
+    let mut already_done: HashSet<(i64, String, i64)> = HashSet::new();
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id
+             FROM tactics_analyzed_games
+             WHERE source_database = ?1 AND rules_version = ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, TACTICS_RULES_VERSION],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        for row in rows {
+            already_done.insert(row?);
+        }
+    }
+
+    let mut pending_keys: HashMap<(i64, String, i64), Vec<TacticsPlyInput>> = HashMap::new();
+    for info in latest.values() {
+        let key = (info.game_id, info.game_fingerprint.clone(), info.run_id);
+        if !already_done.contains(&key) {
+            pending_keys.insert(key, Vec::new());
+        }
+    }
+    if pending_keys.is_empty() {
+        return Ok(0);
+    }
+
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, ply, fen, played_uci, best_uci, eval_cp, mate_in
+             FROM reviewed_plies
+             WHERE source_database = ?1
+             ORDER BY game_id ASC, run_id ASC, ply ASC",
+        )?;
+        let rows = stmt.query_map([source_database], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<i32>>(7)?,
+                row.get::<_, Option<i32>>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (game_id, fp, run_id, ply, fen, played_uci, best_uci, eval_cp, mate_in) = row?;
+            if let Some(plies) = pending_keys.get_mut(&(game_id, fp, run_id)) {
+                plies.push(TacticsPlyInput {
+                    ply,
+                    fen,
+                    played_uci,
+                    best_uci,
+                    eval_cp,
+                    mate_in,
+                });
+            }
+        }
+    }
+
+    let computed_games = pending_keys.len() as u32;
+    let tx = connection.transaction()?;
+    {
+        let mut del_events = tx.prepare(
+            "DELETE FROM tactics_events
+             WHERE source_database = ?1 AND game_id = ?2 AND game_fingerprint = ?3
+               AND run_id = ?4 AND rules_version = ?5",
+        )?;
+        let mut ins_event = tx.prepare(
+            "INSERT OR REPLACE INTO tactics_events(
+                source_database, game_id, game_fingerprint, run_id, ply, rules_version,
+                mover, motif, outcome, cp_swing, uci
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut ins_done = tx.prepare(
+            "INSERT OR REPLACE INTO tactics_analyzed_games(
+                source_database, game_id, game_fingerprint, run_id, rules_version
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for ((game_id, fp, run_id), plies) in pending_keys {
+            del_events.execute(rusqlite::params![
+                source_database,
+                game_id,
+                fp,
+                run_id,
+                TACTICS_RULES_VERSION
+            ])?;
+            let events = analyze_game_tactics(&plies);
+            for ev in events {
+                let mover_str = if ev.mover == shakmaty::Color::White {
+                    "white"
+                } else {
+                    "black"
+                };
+                ins_event.execute(rusqlite::params![
+                    source_database,
+                    game_id,
+                    fp,
+                    run_id,
+                    ev.ply,
+                    TACTICS_RULES_VERSION,
+                    mover_str,
+                    ev.motif.as_str(),
+                    ev.outcome.as_str(),
+                    ev.cp_swing,
+                    ev.uci
+                ])?;
+            }
+            ins_done.execute(rusqlite::params![
+                source_database,
+                game_id,
+                fp,
+                run_id,
+                TACTICS_RULES_VERSION
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(computed_games)
+}
+
+pub fn build_tactics_summary_from_db(
+    connection: &Connection,
+    source_database: &str,
+    stats_path: &str,
+    game_dates: &[GameDateResult],
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> Result<TacticsSummary> {
+    let (_, date_by_id, _, _, _) = summarize_game_dates(game_dates, start_date, end_date);
+    let latest = collect_latest_reviewed_games(
+        connection,
+        source_database,
+        engine_path_filter,
+        depth_filter,
+    )?;
+
+    let mut done_keys: HashSet<(i64, String, i64)> = HashSet::new();
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id
+             FROM tactics_analyzed_games
+             WHERE source_database = ?1 AND rules_version = ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, TACTICS_RULES_VERSION],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        for row in rows {
+            done_keys.insert(row?);
+        }
+    }
+
+    let mut matching_all_reviewed = 0u32;
+    let mut matching_analyzed = 0u32;
+    let mut selected_keys: HashSet<(i64, String, i64)> = HashSet::new();
+    for info in latest.values() {
+        let key = (info.game_id, info.game_fingerprint.clone(), info.run_id);
+        matching_all_reviewed += 1;
+        if done_keys.contains(&key) {
+            matching_analyzed += 1;
+            let game_date = date_by_id.get(&info.game_id).and_then(|d| d.as_deref());
+            if date_in_range(game_date, start_date, end_date) {
+                selected_keys.insert(key);
+            }
+        }
+    }
+
+    let mut grouped_counts: Vec<(String, String, String, u32)> = Vec::new();
+    if !selected_keys.is_empty() {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, mover, motif, outcome, COUNT(*)
+             FROM tactics_events
+             WHERE source_database = ?1 AND rules_version = ?2
+             GROUP BY game_id, game_fingerprint, run_id, mover, motif, outcome",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, TACTICS_RULES_VERSION],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (game_id, fp, run_id, mover, motif, outcome, count) = row?;
+            if selected_keys.contains(&(game_id, fp, run_id)) {
+                grouped_counts.push((mover, motif, outcome, count.max(0) as u32));
+            }
+        }
+    }
+
+    let (motifs, total_found, total_missed, total_allowed, overall_conversion_pct) =
+        aggregate_tactic_counts(&grouped_counts);
+
+    Ok(TacticsSummary {
+        source_database: source_database.to_string(),
+        stats_path: stats_path.to_string(),
+        tactics_rules_version: TACTICS_RULES_VERSION,
+        start_date: start_date.map(|s| s.to_string()),
+        end_date: end_date.map(|s| s.to_string()),
+        analyzed_games: matching_analyzed,
+        total_reviewed_games: matching_all_reviewed,
+        pending_games: matching_all_reviewed.saturating_sub(matching_analyzed),
+        total_found,
+        total_missed,
+        total_allowed,
+        overall_conversion_pct,
+        motifs,
+    })
+}
+
+fn empty_tactics_summary(
+    source_database: String,
+    stats_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+) -> TacticsSummary {
+    let (motifs, total_found, total_missed, total_allowed, overall_conversion_pct) =
+        aggregate_tactic_counts(&[]);
+    TacticsSummary {
+        source_database,
+        stats_path,
+        tactics_rules_version: TACTICS_RULES_VERSION,
+        start_date,
+        end_date,
+        analyzed_games: 0,
+        total_reviewed_games: 0,
+        pending_games: 0,
+        total_found,
+        total_missed,
+        total_allowed,
+        overall_conversion_pct,
+        motifs,
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_tactics_summary(
+    source_database: String,
+    stats_path: String,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> std::result::Result<TacticsSummary, String> {
+    let start = start_date.filter(|s| !s.is_empty());
+    let end = end_date.filter(|s| !s.is_empty());
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        return Ok(empty_tactics_summary(source_database, stats_path, start, end));
+    }
+    let game_dates =
+        get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
+    let connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+    build_tactics_summary_from_db(
+        &connection,
+        &source_database,
+        &stats_path,
+        &game_dates,
+        engine_path.as_deref(),
+        depth,
+        start.as_deref(),
+        end.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn compute_tactics_stats(
+    source_database: String,
+    stats_path: String,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> std::result::Result<TacticsSummary, String> {
+    let start = start_date.filter(|s| !s.is_empty());
+    let end = end_date.filter(|s| !s.is_empty());
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        return Ok(empty_tactics_summary(source_database, stats_path, start, end));
+    }
+    let game_dates =
+        get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
+    let source_clone = source_database.clone();
+    let stats_clone = stats_path.clone();
+    let engine_clone = engine_path.clone();
+    let start_clone = start.clone();
+    let end_clone = end.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+        compute_missing_tactics_in_db(
+            &mut connection,
+            &source_clone,
+            engine_clone.as_deref(),
+            depth,
+        )
+        .map_err(|e| e.to_string())?;
+        build_tactics_summary_from_db(
+            &connection,
+            &source_clone,
+            &stats_clone,
+            &game_dates,
+            engine_clone.as_deref(),
+            depth,
+            start_clone.as_deref(),
+            end_clone.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_advanced_stats_summary(
@@ -1352,5 +1806,103 @@ mod tests {
         assert_eq!(filtered.database_wdl.black_wins, 1);
         assert_eq!(filtered.analyzed_games, 0);
         assert_eq!(filtered.daily_trend.len(), 0);
+    }
+
+    #[test]
+    fn tactics_compute_persists_versioned_events_and_skips_cached_games() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tactics.sqlite");
+        let mut conn = open_stats_database(&path).unwrap();
+        conn.execute(
+            "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES ('db','stockfish','Stockfish','{}','depth',10,?1,?2)",
+            rusqlite::params![REVIEW_RULES_VERSION, SCORE_PERSPECTIVE],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        let fork_fen = "r3k3/8/8/3N4/8/8/8/4K3 w - - 0 1";
+        let after_bad_fen = "r3k3/8/8/3N4/8/8/4K3/8 b - - 1 1";
+        save_completed_game(
+            &mut conn,
+            "db",
+            1,
+            "fp-fork",
+            run_id,
+            "0-1",
+            &[
+                PlyReview {
+                    ply: 0,
+                    fen: fork_fen.into(),
+                    played_uci: Some("e1e2".into()),
+                    eval_cp: Some(600),
+                    mate_in: None,
+                    best_uci: Some("d5c7".into()),
+                    pv_uci: vec!["d5c7".into()],
+                    depth: 10,
+                    nodes: 1000,
+                },
+                PlyReview {
+                    ply: 1,
+                    fen: after_bad_fen.into(),
+                    played_uci: None,
+                    eval_cp: Some(100),
+                    mate_in: None,
+                    best_uci: Some("a8a2".into()),
+                    pv_uci: vec!["a8a2".into()],
+                    depth: 10,
+                    nodes: 1000,
+                },
+            ],
+        )
+        .unwrap();
+
+        let game_dates = vec![GameDateResult {
+            id: 1,
+            result: "0-1".into(),
+            date: Some("2026-12-20".into()),
+        }];
+        let before = build_tactics_summary_from_db(
+            &conn,
+            "db",
+            "tactics.sqlite",
+            &game_dates,
+            Some("stockfish"),
+            Some(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(before.analyzed_games, 0);
+        assert_eq!(before.pending_games, 1);
+
+        let computed =
+            compute_missing_tactics_in_db(&mut conn, "db", Some("stockfish"), Some(10)).unwrap();
+        assert_eq!(computed, 1);
+
+        // Second run must skip the already-computed game cleanly.
+        let computed_again =
+            compute_missing_tactics_in_db(&mut conn, "db", Some("stockfish"), Some(10)).unwrap();
+        assert_eq!(computed_again, 0);
+
+        let after = build_tactics_summary_from_db(
+            &conn,
+            "db",
+            "tactics.sqlite",
+            &game_dates,
+            Some("stockfish"),
+            Some(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after.analyzed_games, 1);
+        assert_eq!(after.pending_games, 0);
+        assert!(after.total_missed >= 1);
+        let fork = after
+            .motifs
+            .iter()
+            .find(|m| m.motif == crate::advanced_stats_tactics::TacticalMotif::Fork)
+            .unwrap();
+        assert_eq!(fork.missed, 1);
+        assert_eq!(fork.white_missed, 1);
     }
 }

@@ -56,3 +56,16 @@ Keep classification labels, symbols, and colors in `moveClassification.ts` so th
   - Fixes flex height clipping around the progress card, and displays explicit `Not analyzed yet`, `Needs refresh (older rules)`, `Partial analysis`, and `Analyzed` states. Unimplemented Stage 4/5 categories (tactics, strategy proxies, brilliant heuristic, opening-book stats, endgame material families) display `—` / `Planned` instead of placeholder numbers.
 
 See `docs/stage-3-handoff.md` for full verification notes, known caveats, and the Stage 4 handoff checklist.
+
+## Tactical motif rules (Stage 4)
+
+- `src-tauri/src/advanced_stats_tactics.rs` implements 8 pure, independently unit-tested heuristic detectors over saved engine evaluations and per-ply FENs (`TACTICS_RULES_VERSION = 1`), without modifying `reviewed_plies` or re-running Stockfish:
+  - Geometric detectors: `checkmate`, `fork`, `pin`, `discovery`, `free_piece`, `removes_defender`, and `trapped_piece` (skipping trapped checks when the opponent king is in check).
+  - `other_tactic`: catch-all for large tactical eval swings (`>= 200 cp` or `>= 18%` win-chance loss or mate) when no simpler geometric motif matches.
+  - Outcomes: `found` (played move matches motif and keeps `<= 60 cp` / `<= 6%` win-chance loss), `missed` (engine best move matches motif and played move loses `>= 120 cp` / `>= 12%` win-chance or mate), and `allowed` (blunder allows the opponent's best reply to trigger a motif).
+- `src-tauri/src/advanced_stats.rs` persists results in dedicated versioned tables (`tactics_events`, `tactics_analyzed_games`) keyed by `TACTICS_RULES_VERSION`, keeping `REVIEW_RULES_VERSION = 2` intact.
+  - `get_tactics_summary` reads cached counts filtered by the active DuckDB date window (`startDate` / `endDate`).
+  - `compute_tactics_stats` computes only uncomputed reviewed games incrementally in one transaction and returns the refreshed summary.
+- `src/components/advanced-stats/AdvancedStatsPage.tsx` connects the **Tactics** tab (`Found` / `Allowed` toggle, conversion rates, White/Black breakdowns, `Tactics v1` + `Heuristic estimate` badges, and **Calculate tactics** button). `Brilliant sacrifices` remains marked `Planned` for Stage 5.
+
+See `docs/stage-4-handoff.md` for live verification counts, known caveats, and the Stage 5 handoff checklist.
