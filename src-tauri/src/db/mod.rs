@@ -434,6 +434,37 @@ fn read_database_info(path: &Path, state: &AppState) -> Result<DatabaseInfo, Err
     })
 }
 
+pub struct GameDateResult {
+    pub id: i64,
+    pub result: String,
+    pub date: Option<String>,
+}
+
+pub fn get_database_game_dates(
+    state: &AppState,
+    path: &Path,
+) -> Result<Vec<GameDateResult>, Error> {
+    let db_pool = get_duckdb_pool(state, path)?;
+    let db = db_pool.get()?;
+    let mut stmt = db.prepare(
+        "SELECT id::BIGINT, COALESCE(result, ''), strftime(utc_timestamp, '%Y-%m-%d')
+         FROM games
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(GameDateResult {
+            id: row.get(0)?,
+            result: row.get(1)?,
+            date: row.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn edit_db_info(

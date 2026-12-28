@@ -1,17 +1,63 @@
 //! Persistent records for bulk game review. Kept separate from user game databases.
+use crate::advanced_stats_metrics::{
+    aggregate_reviewed_games, build_ply_fens, AdvancedStatsSummary, DatabaseWdl, GameEvalRecord,
+    PlyEvalRecord, METRICS_RULES_VERSION, REVIEW_RULES_VERSION, SCORE_PERSPECTIVE,
+};
+use crate::chess::{review_positions, BestMoves};
+use crate::db::{get_database_game_dates, GameDateResult};
 use crate::AppState;
-use crate::chess::review_positions;
 use rusqlite::{Connection, Result};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tauri::Emitter;
 use vampirc_uci::uci::ScoreValue;
 
-const _SCHEMA_VERSION: i64 = 1;
+const STATS_SCHEMA_VERSION: i64 = 1;
+const DEFAULT_REVIEW_DEPTH: u32 = 10;
 
-/// Stage 2 vertical slice: review one explicit UCI game and persist it.
+/// Build per-ply review records with the exact position FEN for every ply (`0..=moves.len()`).
+fn build_ply_reviews(
+    start_fen: &str,
+    moves: &[String],
+    reviewed: Vec<BestMoves>,
+) -> std::result::Result<Vec<PlyReview>, String> {
+    let fens = build_ply_fens(start_fen, moves)?;
+    if reviewed.len() != fens.len() {
+        return Err(format!(
+            "Engine returned {} evaluations for {} positions",
+            reviewed.len(),
+            fens.len()
+        ));
+    }
+    let plies = reviewed
+        .into_iter()
+        .zip(fens)
+        .enumerate()
+        .map(|(index, (best, ply_fen))| {
+            let (eval_cp, mate_in) = match best.score.value {
+                ScoreValue::Cp(cp) => (Some(cp), None),
+                ScoreValue::Mate(mate) => (None, Some(mate)),
+            };
+            PlyReview {
+                ply: index as u32,
+                fen: ply_fen,
+                played_uci: moves.get(index).cloned(),
+                eval_cp,
+                mate_in,
+                best_uci: best.uci_moves.first().cloned(),
+                pv_uci: best.uci_moves,
+                depth: best.depth,
+                nodes: best.nodes,
+            }
+        })
+        .collect();
+    Ok(plies)
+}
+
+/// Stage 2/3 vertical slice: review one explicit UCI game and persist it.
 #[tauri::command]
 #[specta::specta]
 pub async fn review_single_game(
@@ -24,7 +70,7 @@ pub async fn review_single_game(
     moves: Vec<String>,
     depth: u32,
     result: String,
-) -> Result<u32, String> {
+) -> std::result::Result<u32, String> {
     let reviewed = review_positions(
         engine_path.clone().into(),
         fen.clone(),
@@ -33,38 +79,26 @@ pub async fn review_single_game(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let plies = build_ply_reviews(&fen, &moves, reviewed)?;
     let mut connection = open_stats_database(Path::new(&stats_path)).map_err(|e| e.to_string())?;
     let engine_name = Path::new(&engine_path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("UCI engine");
-    connection.execute(
-        "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version) VALUES (?1,?2,?3,'{}','depth',?4,1)",
-        rusqlite::params![source_database, engine_path, engine_name, depth],
-    ).map_err(|e| e.to_string())?;
+    connection
+        .execute(
+            "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES (?1,?2,?3,'{}','depth',?4,?5,?6)",
+            rusqlite::params![
+                source_database,
+                engine_path,
+                engine_name,
+                depth,
+                REVIEW_RULES_VERSION,
+                SCORE_PERSPECTIVE
+            ],
+        )
+        .map_err(|e| e.to_string())?;
     let run_id = connection.last_insert_rowid();
-    let plies: Vec<PlyReview> = reviewed
-        .into_iter()
-        .enumerate()
-        .map(|(index, best)| {
-            let score = match best.score.value {
-                ScoreValue::Cp(cp) => (Some(cp), None),
-                ScoreValue::Mate(mate) => (None, Some(mate)),
-            };
-            let ply = index as u32;
-            PlyReview {
-                ply,
-                fen: fen.clone(),
-                played_uci: moves.get(index).cloned(),
-                eval_cp: score.0,
-                mate_in: score.1,
-                best_uci: best.uci_moves.first().cloned(),
-                pv_uci: best.uci_moves,
-                depth: best.depth,
-                nodes: best.nodes,
-            }
-        })
-        .collect();
     save_completed_game(
         &mut connection,
         &source_database,
@@ -78,7 +112,23 @@ pub async fn review_single_game(
     Ok(plies.len() as u32)
 }
 
+fn ensure_column(connection: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.map(|n| n == column).unwrap_or(false));
+    if !exists {
+        connection.execute_batch(ddl)?;
+    }
+    Ok(())
+}
+
 pub fn open_stats_database(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let connection = Connection::open(path)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.execute_batch(
@@ -96,6 +146,7 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
            budget_kind TEXT NOT NULL CHECK (budget_kind IN ('depth','nodes','time')),
            budget_value INTEGER NOT NULL CHECK (budget_value > 0),
            rules_version INTEGER NOT NULL,
+           score_perspective TEXT NOT NULL DEFAULT 'white',
            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
          );
          CREATE TABLE IF NOT EXISTS reviewed_games (
@@ -137,9 +188,34 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
            PRIMARY KEY(source_database, game_id, game_fingerprint, run_id)
          );
-         INSERT INTO stats_meta(key, value) VALUES ('schema_version', '1')
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-         COMMIT;"
+         COMMIT;",
+    )?;
+    // Upgrade Stage 1/2 databases transparently before writing metadata.
+    ensure_column(
+        &connection,
+        "review_runs",
+        "score_perspective",
+        "ALTER TABLE review_runs ADD COLUMN score_perspective TEXT NOT NULL DEFAULT 'white';",
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [STATS_SCHEMA_VERSION.to_string()],
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('review_rules_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [REVIEW_RULES_VERSION.to_string()],
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('metrics_rules_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [METRICS_RULES_VERSION.to_string()],
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('score_perspective', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCORE_PERSPECTIVE],
     )?;
     Ok(connection)
 }
@@ -174,9 +250,18 @@ fn is_game_reviewed(
            JOIN review_runs r ON r.id = g.run_id
            WHERE g.source_database = ?1 AND g.game_id = ?2 AND g.game_fingerprint = ?3
              AND g.status = 'complete' AND r.engine_path = ?4
-             AND r.budget_kind = 'depth' AND r.budget_value = ?5 AND r.rules_version = 1
+             AND r.budget_kind = 'depth' AND r.budget_value = ?5
+             AND r.rules_version = ?6 AND r.score_perspective = ?7
          )",
-        rusqlite::params![source, game_id, fingerprint, engine_path, depth],
+        rusqlite::params![
+            source,
+            game_id,
+            fingerprint,
+            engine_path,
+            depth,
+            REVIEW_RULES_VERSION,
+            SCORE_PERSPECTIVE
+        ],
         |row| row.get(0),
     )
 }
@@ -202,13 +287,77 @@ pub struct ReviewProgress {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedGameKey {
+    pub game_id: i64,
+    pub game_fingerprint: String,
+}
+
+fn list_reviewed_game_keys(
+    connection: &Connection,
+    source: &str,
+    engine_path: &str,
+    depth: u32,
+) -> Result<Vec<ReviewedGameKey>> {
+    let mut stmt = connection.prepare(
+        "SELECT DISTINCT g.game_id, g.game_fingerprint
+         FROM reviewed_games g
+         JOIN review_runs r ON r.id = g.run_id
+         WHERE g.source_database = ?1
+           AND g.status = 'complete'
+           AND r.engine_path = ?2
+           AND r.budget_kind = 'depth'
+           AND r.budget_value = ?3
+           AND r.rules_version = ?4
+           AND r.score_perspective = ?5",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![
+            source,
+            engine_path,
+            depth,
+            REVIEW_RULES_VERSION,
+            SCORE_PERSPECTIVE
+        ],
+        |row| {
+            Ok(ReviewedGameKey {
+                game_id: row.get(0)?,
+                game_fingerprint: row.get(1)?,
+            })
+        },
+    )?;
+    let mut keys = Vec::new();
+    for row in rows {
+        keys.push(row?);
+    }
+    Ok(keys)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_reviewed_game_keys(
+    source_database: String,
+    stats_path: String,
+    engine_path: String,
+    depth: u32,
+) -> std::result::Result<Vec<ReviewedGameKey>, String> {
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        return Ok(Vec::new());
+    }
+    let connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+    list_reviewed_game_keys(&connection, &source_database, &engine_path, depth)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn set_review_job_state(
     job_id: String,
     state_name: String,
     state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
+) -> std::result::Result<(), String> {
     let value = match state_name.as_str() {
         "pause" => 1,
         "resume" => 0,
@@ -233,7 +382,7 @@ pub async fn review_game_batch(
     depth: u32,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<Vec<i64>, String> {
+) -> std::result::Result<Vec<i64>, String> {
     use std::sync::Arc;
     let control = Arc::new(std::sync::atomic::AtomicU8::new(0));
     if state
@@ -246,43 +395,209 @@ pub async fn review_game_batch(
     let total = games.len() as u32;
     let result = async {
         let mut failed_ids = Vec::new();
-        let mut connection = open_stats_database(Path::new(&stats_path)).map_err(|e| e.to_string())?;
-        let engine_name = Path::new(&engine_path).file_name().and_then(|n| n.to_str()).unwrap_or("UCI engine");
-        connection.execute("INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version) VALUES (?1,?2,?3,'{}','depth',?4,1)", rusqlite::params![source_database, engine_path, engine_name, depth]).map_err(|e| e.to_string())?;
+        let mut connection =
+            open_stats_database(Path::new(&stats_path)).map_err(|e| e.to_string())?;
+        // Avoid creating empty `review_runs` rows when every game in the chunk is already reviewed.
+        let mut needs_work = false;
+        for game in &games {
+            if !is_game_reviewed(
+                &connection,
+                &source_database,
+                game.id,
+                &game.fingerprint,
+                &engine_path,
+                depth,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                needs_work = true;
+                break;
+            }
+        }
+        if !needs_work {
+            let _ = app.emit(
+                "advanced-stats-progress",
+                ReviewProgress {
+                    job_id: job_id.clone(),
+                    done: total,
+                    total,
+                    current_game: None,
+                    state: "complete".into(),
+                    error: None,
+                },
+            );
+            return Ok::<Vec<i64>, String>(Vec::new());
+        }
+        let engine_name = Path::new(&engine_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("UCI engine");
+        connection
+            .execute(
+                "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES (?1,?2,?3,'{}','depth',?4,?5,?6)",
+                rusqlite::params![
+                    source_database,
+                    engine_path,
+                    engine_name,
+                    depth,
+                    REVIEW_RULES_VERSION,
+                    SCORE_PERSPECTIVE
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         let run_id = connection.last_insert_rowid();
         for (index, game) in games.iter().enumerate() {
-            while control.load(Ordering::SeqCst) == 1 { tokio::time::sleep(std::time::Duration::from_millis(150)).await; }
+            while control.load(Ordering::SeqCst) == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
             if control.load(Ordering::SeqCst) == 2 {
                 for pending in games.iter().skip(index) {
                     failed_ids.push(pending.id);
-                    set_queue_status(&connection, &source_database, pending.id, &pending.fingerprint, run_id, "cancelled", Some("Cancelled by user")).map_err(|e| e.to_string())?;
+                    set_queue_status(
+                        &connection,
+                        &source_database,
+                        pending.id,
+                        &pending.fingerprint,
+                        run_id,
+                        "cancelled",
+                        Some("Cancelled by user"),
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
                 break;
             }
-            if is_game_reviewed(&connection, &source_database, game.id, &game.fingerprint, &engine_path, depth).map_err(|e| e.to_string())? {
-                let _ = app.emit("advanced-stats-progress", ReviewProgress { job_id: job_id.clone(), done: index as u32 + 1, total, current_game: None, state: "running".into(), error: None });
+            if is_game_reviewed(
+                &connection,
+                &source_database,
+                game.id,
+                &game.fingerprint,
+                &engine_path,
+                depth,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                let _ = app.emit(
+                    "advanced-stats-progress",
+                    ReviewProgress {
+                        job_id: job_id.clone(),
+                        done: index as u32 + 1,
+                        total,
+                        current_game: None,
+                        state: "running".into(),
+                        error: None,
+                    },
+                );
                 continue;
             }
-            set_queue_status(&connection, &source_database, game.id, &game.fingerprint, run_id, "running", None).map_err(|e| e.to_string())?;
-            let event = ReviewProgress { job_id: job_id.clone(), done: index as u32, total, current_game: Some(game.id), state: "running".into(), error: None };
+            set_queue_status(
+                &connection,
+                &source_database,
+                game.id,
+                &game.fingerprint,
+                run_id,
+                "running",
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let event = ReviewProgress {
+                job_id: job_id.clone(),
+                done: index as u32,
+                total,
+                current_game: Some(game.id),
+                state: "running".into(),
+                error: None,
+            };
             let _ = app.emit("advanced-stats-progress", event);
-            match review_positions(engine_path.clone().into(), game.fen.clone(), game.moves.clone(), depth).await {
-                Ok(reviewed) => {
-                    let plies: Vec<PlyReview> = reviewed.into_iter().enumerate().map(|(i,best)| { let score = match best.score.value { ScoreValue::Cp(cp)=>(Some(cp),None), ScoreValue::Mate(mate)=>(None,Some(mate)) }; PlyReview { ply:i as u32, fen:game.fen.clone(), played_uci:game.moves.get(i).cloned(), eval_cp:score.0, mate_in:score.1, best_uci:best.uci_moves.first().cloned(), pv_uci:best.uci_moves, depth:best.depth, nodes:best.nodes } }).collect();
-                    save_completed_game(&mut connection, &source_database, game.id, &game.fingerprint, run_id, &game.result, &plies).map_err(|e|e.to_string())?;
-                    set_queue_status(&connection, &source_database, game.id, &game.fingerprint, run_id, "complete", None).map_err(|e|e.to_string())?;
-                }
+            match review_positions(
+                engine_path.clone().into(),
+                game.fen.clone(),
+                game.moves.clone(),
+                depth,
+            )
+            .await
+            {
+                Ok(reviewed) => match build_ply_reviews(&game.fen, &game.moves, reviewed) {
+                    Ok(plies) => {
+                        save_completed_game(
+                            &mut connection,
+                            &source_database,
+                            game.id,
+                            &game.fingerprint,
+                            run_id,
+                            &game.result,
+                            &plies,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        set_queue_status(
+                            &connection,
+                            &source_database,
+                            game.id,
+                            &game.fingerprint,
+                            run_id,
+                            "complete",
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Err(error) => {
+                        failed_ids.push(game.id);
+                        set_queue_status(
+                            &connection,
+                            &source_database,
+                            game.id,
+                            &game.fingerprint,
+                            run_id,
+                            "failed",
+                            Some(&error),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                },
                 Err(error) => {
                     failed_ids.push(game.id);
-                    set_queue_status(&connection, &source_database, game.id, &game.fingerprint, run_id, "failed", Some(&error.to_string())).map_err(|e|e.to_string())?;
+                    set_queue_status(
+                        &connection,
+                        &source_database,
+                        game.id,
+                        &game.fingerprint,
+                        run_id,
+                        "failed",
+                        Some(&error.to_string()),
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
-            let _ = app.emit("advanced-stats-progress", ReviewProgress { job_id:job_id.clone(), done:index as u32+1, total, current_game:None, state:"running".into(), error:None });
+            let _ = app.emit(
+                "advanced-stats-progress",
+                ReviewProgress {
+                    job_id: job_id.clone(),
+                    done: index as u32 + 1,
+                    total,
+                    current_game: None,
+                    state: "running".into(),
+                    error: None,
+                },
+            );
         }
-        let final_state = if control.load(Ordering::SeqCst)==2 {"cancelled"} else {"complete"};
-        let _ = app.emit("advanced-stats-progress", ReviewProgress {job_id:job_id.clone(),done:total,total,current_game:None,state:final_state.into(),error:None});
-        Ok::<Vec<i64>,String>(failed_ids)
-    }.await;
+        let final_state = if control.load(Ordering::SeqCst) == 2 {
+            "cancelled"
+        } else {
+            "complete"
+        };
+        let _ = app.emit(
+            "advanced-stats-progress",
+            ReviewProgress {
+                job_id: job_id.clone(),
+                done: total,
+                total,
+                current_game: None,
+                state: final_state.into(),
+                error: None,
+            },
+        );
+        Ok::<Vec<i64>, String>(failed_ids)
+    }
+    .await;
     state.review_jobs.remove(&job_id);
     result
 }
@@ -345,6 +660,391 @@ pub fn save_completed_game(
     tx.commit()
 }
 
+fn date_in_range(date: Option<&str>, start_date: Option<&str>, end_date: Option<&str>) -> bool {
+    if start_date.is_none() && end_date.is_none() {
+        return true;
+    }
+    let Some(day) = date.filter(|d| !d.is_empty()) else {
+        return false;
+    };
+    if let Some(start) = start_date {
+        if day < start {
+            return false;
+        }
+    }
+    if let Some(end) = end_date {
+        if day > end {
+            return false;
+        }
+    }
+    true
+}
+
+fn summarize_game_dates(
+    game_dates: &[GameDateResult],
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> (DatabaseWdl, HashMap<i64, Option<String>>, Option<String>, Option<String>, u32) {
+    let mut wdl = DatabaseWdl::default();
+    let mut date_by_id = HashMap::with_capacity(game_dates.len());
+    let mut earliest: Option<String> = None;
+    let mut latest: Option<String> = None;
+    let total_database_games = game_dates.len() as u32;
+
+    for game in game_dates {
+        if let Some(day) = game.date.as_deref().filter(|d| !d.is_empty()) {
+            if earliest.as_deref().is_none_or(|e| day < e) {
+                earliest = Some(day.to_string());
+            }
+            if latest.as_deref().is_none_or(|l| day > l) {
+                latest = Some(day.to_string());
+            }
+        }
+        date_by_id.insert(game.id, game.date.clone());
+        if !date_in_range(game.date.as_deref(), start_date, end_date) {
+            continue;
+        }
+        wdl.total_games += 1;
+        match game.result.as_str() {
+            "1-0" => wdl.white_wins += 1,
+            "1/2-1/2" => wdl.draws += 1,
+            "0-1" => wdl.black_wins += 1,
+            _ => wdl.unknown_results += 1,
+        }
+    }
+
+    (wdl, date_by_id, earliest, latest, total_database_games)
+}
+
+fn empty_summary(
+    source_database: String,
+    stats_path: String,
+    database_wdl: DatabaseWdl,
+    total_database_games: u32,
+    earliest_game_date: Option<String>,
+    latest_game_date: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+) -> AdvancedStatsSummary {
+    let agg = aggregate_reviewed_games(&[]);
+    AdvancedStatsSummary {
+        source_database,
+        stats_path,
+        rules_version: REVIEW_RULES_VERSION,
+        metrics_rules_version: METRICS_RULES_VERSION,
+        score_perspective: SCORE_PERSPECTIVE.to_string(),
+        engine_path,
+        budget_kind: depth.map(|_| "depth".to_string()),
+        budget_value: depth,
+        start_date,
+        end_date,
+        earliest_game_date,
+        latest_game_date,
+        total_database_games,
+        total_analyzed_games: 0,
+        remaining_games: database_wdl.total_games,
+        database_wdl,
+        analyzed_games: 0,
+        stale_games: 0,
+        failed_games: 0,
+        total_plies: agg.total_plies,
+        evaluated_moves: agg.evaluated_moves,
+        last_reviewed_at: None,
+        overall: agg.overall,
+        phases: agg.phases,
+        daily_trend: agg.daily_trend,
+        game_trend: agg.game_trend,
+    }
+}
+
+struct LatestGameRow {
+    game_id: i64,
+    game_fingerprint: String,
+    run_id: i64,
+    result: String,
+    reviewed_at: String,
+    engine_path: String,
+    budget_kind: String,
+    budget_value: u32,
+}
+
+pub fn build_summary_from_db(
+    connection: &Connection,
+    source_database: &str,
+    stats_path: &str,
+    game_dates: &[GameDateResult],
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> Result<AdvancedStatsSummary> {
+    let (database_wdl, date_by_id, earliest_game_date, latest_game_date, total_database_games) =
+        summarize_game_dates(game_dates, start_date, end_date);
+    let mut latest_all_by_game: HashMap<i64, LatestGameRow> = HashMap::new();
+    let mut all_complete_game_ids: HashSet<i64> = HashSet::new();
+
+    {
+        let mut stmt = connection.prepare(
+            "SELECT g.game_id, g.game_fingerprint, g.run_id, g.result, g.reviewed_at,
+                    r.engine_path, r.budget_kind, r.budget_value, r.rules_version, r.score_perspective
+             FROM reviewed_games g
+             JOIN review_runs r ON r.id = g.run_id
+             WHERE g.source_database = ?1 AND g.status = 'complete'
+             ORDER BY g.game_id ASC, g.run_id DESC",
+        )?;
+        let rows = stmt.query_map([source_database], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                game_id,
+                game_fingerprint,
+                run_id,
+                result,
+                reviewed_at,
+                engine_path,
+                budget_kind,
+                budget_value,
+                rules_version,
+                score_perspective,
+            ) = row?;
+            all_complete_game_ids.insert(game_id);
+            if latest_all_by_game.contains_key(&game_id) {
+                continue;
+            }
+            if rules_version != REVIEW_RULES_VERSION || score_perspective != SCORE_PERSPECTIVE {
+                continue;
+            }
+            if let Some(expected_engine) = engine_path_filter {
+                if engine_path != expected_engine {
+                    continue;
+                }
+            }
+            if let Some(expected_depth) = depth_filter {
+                if budget_kind != "depth" || budget_value != expected_depth as i64 {
+                    continue;
+                }
+            }
+            latest_all_by_game.insert(
+                game_id,
+                LatestGameRow {
+                    game_id,
+                    game_fingerprint,
+                    run_id,
+                    result,
+                    reviewed_at,
+                    engine_path,
+                    budget_kind,
+                    budget_value: budget_value.max(0) as u32,
+                },
+            );
+        }
+    }
+
+    let total_analyzed_games = latest_all_by_game.len() as u32;
+    let stale_games = all_complete_game_ids
+        .iter()
+        .filter(|game_id| !latest_all_by_game.contains_key(game_id))
+        .count() as u32;
+
+    let mut failed_game_ids: HashSet<i64> = HashSet::new();
+    {
+        let mut seen_queue_game: HashSet<i64> = HashSet::new();
+        let mut stmt = connection.prepare(
+            "SELECT game_id, status FROM review_queue
+             WHERE source_database = ?1
+             ORDER BY game_id ASC, run_id DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([source_database], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (game_id, status) = row?;
+            if seen_queue_game.insert(game_id)
+                && status == "failed"
+                && !latest_all_by_game.contains_key(&game_id)
+            {
+                failed_game_ids.insert(game_id);
+            }
+        }
+    }
+    let failed_games = failed_game_ids.len() as u32;
+
+    // Filter reviewed games to the selected date window.
+    let mut game_ids: Vec<i64> = latest_all_by_game
+        .keys()
+        .copied()
+        .filter(|id| {
+            let game_date = date_by_id.get(id).and_then(|d| d.as_deref());
+            date_in_range(game_date, start_date, end_date)
+        })
+        .collect();
+    game_ids.sort_unstable();
+
+    let analyzed_games = game_ids.len() as u32;
+    let mut selected_keys: HashMap<(i64, String, i64), usize> = HashMap::new();
+    let mut game_records: Vec<GameEvalRecord> = Vec::with_capacity(game_ids.len());
+    let mut last_reviewed_at: Option<String> = None;
+    let mut observed_engine: Option<String> = engine_path_filter.map(|s| s.to_string());
+    let mut observed_budget_kind: Option<String> = depth_filter.map(|_| "depth".to_string());
+    let mut observed_budget_value: Option<u32> = depth_filter;
+
+    for game_id in game_ids {
+        let info = &latest_all_by_game[&game_id];
+        if last_reviewed_at
+            .as_ref()
+            .is_none_or(|current| info.reviewed_at > *current)
+        {
+            last_reviewed_at = Some(info.reviewed_at.clone());
+        }
+        if observed_engine.is_none() {
+            observed_engine = Some(info.engine_path.clone());
+        }
+        if observed_budget_kind.is_none() {
+            observed_budget_kind = Some(info.budget_kind.clone());
+        }
+        if observed_budget_value.is_none() {
+            observed_budget_value = Some(info.budget_value);
+        }
+        let idx = game_records.len();
+        selected_keys.insert(
+            (info.game_id, info.game_fingerprint.clone(), info.run_id),
+            idx,
+        );
+        game_records.push(GameEvalRecord {
+            game_id: info.game_id,
+            result: info.result.clone(),
+            reviewed_at: info.reviewed_at.clone(),
+            game_date: date_by_id.get(&game_id).cloned().flatten(),
+            plies: Vec::new(),
+        });
+    }
+
+    if !selected_keys.is_empty() {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, ply, fen, eval_cp, mate_in
+             FROM reviewed_plies
+             WHERE source_database = ?1
+             ORDER BY game_id ASC, run_id ASC, ply ASC",
+        )?;
+        let rows = stmt.query_map([source_database], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i32>>(5)?,
+                row.get::<_, Option<i32>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (game_id, fingerprint, run_id, ply, fen, eval_cp, mate_in) = row?;
+            if let Some(&idx) = selected_keys.get(&(game_id, fingerprint, run_id)) {
+                game_records[idx].plies.push(PlyEvalRecord {
+                    ply,
+                    fen,
+                    eval_cp,
+                    mate_in,
+                });
+            }
+        }
+    }
+
+    let agg = aggregate_reviewed_games(&game_records);
+    let remaining_games = database_wdl.total_games.saturating_sub(analyzed_games);
+
+    Ok(AdvancedStatsSummary {
+        source_database: source_database.to_string(),
+        stats_path: stats_path.to_string(),
+        rules_version: REVIEW_RULES_VERSION,
+        metrics_rules_version: METRICS_RULES_VERSION,
+        score_perspective: SCORE_PERSPECTIVE.to_string(),
+        engine_path: observed_engine,
+        budget_kind: observed_budget_kind,
+        budget_value: observed_budget_value,
+        start_date: start_date.map(|s| s.to_string()),
+        end_date: end_date.map(|s| s.to_string()),
+        earliest_game_date,
+        latest_game_date,
+        total_database_games,
+        total_analyzed_games,
+        database_wdl,
+        analyzed_games,
+        stale_games,
+        failed_games,
+        remaining_games,
+        total_plies: agg.total_plies,
+        evaluated_moves: agg.evaluated_moves,
+        last_reviewed_at,
+        overall: agg.overall,
+        phases: agg.phases,
+        daily_trend: agg.daily_trend,
+        game_trend: agg.game_trend,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_advanced_stats_summary(
+    source_database: String,
+    stats_path: String,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> std::result::Result<AdvancedStatsSummary, String> {
+    let start = start_date.filter(|s| !s.is_empty());
+    let end = end_date.filter(|s| !s.is_empty());
+    let game_dates =
+        get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
+
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        let (database_wdl, _, earliest, latest, total_database_games) =
+            summarize_game_dates(&game_dates, start.as_deref(), end.as_deref());
+        return Ok(empty_summary(
+            source_database,
+            stats_path,
+            database_wdl,
+            total_database_games,
+            earliest,
+            latest,
+            start,
+            end,
+            engine_path,
+            depth.or(Some(DEFAULT_REVIEW_DEPTH)),
+        ));
+    }
+
+    let connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+    build_summary_from_db(
+        &connection,
+        &source_database,
+        &stats_path,
+        &game_dates,
+        engine_path.as_deref(),
+        depth,
+        start.as_deref(),
+        end.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,7 +1054,7 @@ mod tests {
         let Ok(engine_path) = std::env::var("STOCKFISH_TEST_PATH") else {
             return;
         };
-        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR/ w KQkq - 0 1";
         let moves = vec!["e2e4".to_string(), "e7e5".to_string()];
         let results = review_positions(engine_path.into(), fen.into(), moves.clone(), 10)
             .await
@@ -365,32 +1065,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut connection =
             open_stats_database(&directory.path().join("stockfish-smoke.sqlite")).unwrap();
-        connection.execute(
-            "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version) VALUES ('smoke','stockfish','Stockfish','{}','depth',10,1)",
-            [],
-        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES ('smoke','stockfish','Stockfish','{}','depth',10,?1,?2)",
+                rusqlite::params![REVIEW_RULES_VERSION, SCORE_PERSPECTIVE],
+            )
+            .unwrap();
         let run_id = connection.last_insert_rowid();
-        let plies: Vec<PlyReview> = results
-            .into_iter()
-            .enumerate()
-            .map(|(index, best)| {
-                let (eval_cp, mate_in) = match best.score.value {
-                    ScoreValue::Cp(cp) => (Some(cp), None),
-                    ScoreValue::Mate(mate) => (None, Some(mate)),
-                };
-                PlyReview {
-                    ply: index as u32,
-                    fen: fen.into(),
-                    played_uci: moves.get(index).cloned(),
-                    eval_cp,
-                    mate_in,
-                    best_uci: best.uci_moves.first().cloned(),
-                    pv_uci: best.uci_moves,
-                    depth: best.depth,
-                    nodes: best.nodes,
-                }
-            })
-            .collect();
+        let plies = build_ply_reviews(fen, &moves, results).unwrap();
+        assert_ne!(plies[0].fen, plies[1].fen);
+        assert_ne!(plies[1].fen, plies[2].fen);
         save_completed_game(
             &mut connection,
             "smoke",
@@ -425,10 +1109,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("review-stats.sqlite");
         let mut connection = open_stats_database(&path).unwrap();
-        connection.execute(
-            "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version) VALUES ('source','stockfish','Stockfish','{}','depth',8,1)",
-            [],
-        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES ('source','stockfish','Stockfish','{}','depth',8,?1,?2)",
+                rusqlite::params![REVIEW_RULES_VERSION, SCORE_PERSPECTIVE],
+            )
+            .unwrap();
         let run_id = connection.last_insert_rowid();
         save_completed_game(
             &mut connection,
@@ -465,5 +1151,206 @@ mod tests {
             )
             .unwrap();
         assert_eq!((games, plies), (1, 1));
+    }
+
+    #[test]
+    fn legacy_rules_version_rows_are_marked_stale_and_refreshed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.sqlite");
+        // Simulate a Stage 2 schema without `score_perspective` and with `rules_version = 1`.
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE stats_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE review_runs (
+                   id INTEGER PRIMARY KEY,
+                   source_database TEXT NOT NULL,
+                   engine_path TEXT NOT NULL,
+                   engine_name TEXT NOT NULL,
+                   engine_options_json TEXT NOT NULL,
+                   budget_kind TEXT NOT NULL,
+                   budget_value INTEGER NOT NULL,
+                   rules_version INTEGER NOT NULL,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                 );
+                 CREATE TABLE reviewed_games (
+                   source_database TEXT NOT NULL,
+                   game_id INTEGER NOT NULL,
+                   game_fingerprint TEXT NOT NULL,
+                   run_id INTEGER NOT NULL,
+                   status TEXT NOT NULL,
+                   error TEXT,
+                   result TEXT NOT NULL,
+                   reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (source_database, game_id, game_fingerprint, run_id)
+                 );
+                 CREATE TABLE reviewed_plies (
+                   source_database TEXT NOT NULL,
+                   game_id INTEGER NOT NULL,
+                   game_fingerprint TEXT NOT NULL,
+                   run_id INTEGER NOT NULL,
+                   ply INTEGER NOT NULL,
+                   fen TEXT NOT NULL,
+                   played_uci TEXT,
+                   eval_cp INTEGER,
+                   mate_in INTEGER,
+                   best_uci TEXT,
+                   pv_uci TEXT NOT NULL,
+                   depth INTEGER NOT NULL,
+                   nodes INTEGER NOT NULL,
+                   PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, ply)
+                 );
+                 CREATE TABLE review_queue (
+                   source_database TEXT NOT NULL,
+                   game_id INTEGER NOT NULL,
+                   game_fingerprint TEXT NOT NULL,
+                   run_id INTEGER NOT NULL,
+                   status TEXT NOT NULL,
+                   error TEXT,
+                   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (source_database, game_id, game_fingerprint, run_id)
+                 );
+                 INSERT INTO review_runs VALUES (1,'db','stockfish','Stockfish','{}','depth',10,1,'2026-12-26 00:00:00');
+                 INSERT INTO reviewed_games VALUES ('db',1,'fp1',1,'complete',NULL,'1-0','2026-12-26 00:00:00');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let mut conn = open_stats_database(&path).unwrap();
+        assert!(!is_game_reviewed(&conn, "db", 1, "fp1", "stockfish", 10).unwrap());
+        assert!(list_reviewed_game_keys(&conn, "db", "stockfish", 10)
+            .unwrap()
+            .is_empty());
+
+        let game_dates = vec![
+            GameDateResult {
+                id: 1,
+                result: "1-0".into(),
+                date: Some("2026-12-20".into()),
+            },
+            GameDateResult {
+                id: 2,
+                result: "0-1".into(),
+                date: Some("2026-08-01".into()),
+            },
+        ];
+        let before = build_summary_from_db(
+            &conn,
+            "db",
+            "legacy.sqlite",
+            &game_dates,
+            Some("stockfish"),
+            Some(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(before.analyzed_games, 0);
+        assert_eq!(before.stale_games, 1);
+        assert_eq!(before.remaining_games, 2);
+
+        // Now save a current-rules review for game 1 with exact per-ply FENs.
+        conn.execute(
+            "INSERT INTO review_runs(source_database,engine_path,engine_name,engine_options_json,budget_kind,budget_value,rules_version,score_perspective) VALUES ('db','stockfish','Stockfish','{}','depth',10,?1,?2)",
+            rusqlite::params![REVIEW_RULES_VERSION, SCORE_PERSPECTIVE],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        let fens = build_ply_fens(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            &["e2e4".to_string(), "e7e5".to_string()],
+        )
+        .unwrap();
+        save_completed_game(
+            &mut conn,
+            "db",
+            1,
+            "fp1",
+            run_id,
+            "1-0",
+            &[
+                PlyReview {
+                    ply: 0,
+                    fen: fens[0].clone(),
+                    played_uci: Some("e2e4".into()),
+                    eval_cp: Some(20),
+                    mate_in: None,
+                    best_uci: Some("e2e4".into()),
+                    pv_uci: vec!["e2e4".into()],
+                    depth: 10,
+                    nodes: 1000,
+                },
+                PlyReview {
+                    ply: 1,
+                    fen: fens[1].clone(),
+                    played_uci: Some("e7e5".into()),
+                    eval_cp: Some(20),
+                    mate_in: None,
+                    best_uci: Some("e7e5".into()),
+                    pv_uci: vec!["e7e5".into()],
+                    depth: 10,
+                    nodes: 1000,
+                },
+                PlyReview {
+                    ply: 2,
+                    fen: fens[2].clone(),
+                    played_uci: None,
+                    eval_cp: Some(120),
+                    mate_in: None,
+                    best_uci: None,
+                    pv_uci: vec![],
+                    depth: 10,
+                    nodes: 1000,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(is_game_reviewed(&conn, "db", 1, "fp1", "stockfish", 10).unwrap());
+        let keys = list_reviewed_game_keys(&conn, "db", "stockfish", 10).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].game_id, 1);
+        assert_eq!(keys[0].game_fingerprint, "fp1");
+
+        let after = build_summary_from_db(
+            &conn,
+            "db",
+            "legacy.sqlite",
+            &game_dates,
+            Some("stockfish"),
+            Some(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after.analyzed_games, 1);
+        assert_eq!(after.stale_games, 0);
+        assert_eq!(after.remaining_games, 1);
+        assert_eq!(after.evaluated_moves, 2);
+        assert_eq!(after.overall.white.avg_cpl, Some(0.0));
+        assert_eq!(after.overall.black.avg_cpl, Some(100.0));
+        assert_eq!(after.rules_version, REVIEW_RULES_VERSION);
+        assert_eq!(after.daily_trend.len(), 1);
+        assert_eq!(after.daily_trend[0].date, "2026-12-20");
+        assert_eq!(after.earliest_game_date.as_deref(), Some("2026-08-01"));
+        assert_eq!(after.latest_game_date.as_deref(), Some("2026-12-20"));
+
+        // Date filter excluding game 1 returns 0 analyzed games in range while preserving totals.
+        let filtered = build_summary_from_db(
+            &conn,
+            "db",
+            "legacy.sqlite",
+            &game_dates,
+            Some("stockfish"),
+            Some(10),
+            Some("2026-07-01"),
+            Some("2026-09-01"),
+        )
+        .unwrap();
+        assert_eq!(filtered.total_database_games, 2);
+        assert_eq!(filtered.total_analyzed_games, 1);
+        assert_eq!(filtered.database_wdl.total_games, 1);
+        assert_eq!(filtered.database_wdl.black_wins, 1);
+        assert_eq!(filtered.analyzed_games, 0);
+        assert_eq!(filtered.daily_trend.len(), 0);
     }
 }

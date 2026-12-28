@@ -5,6 +5,7 @@
 
 mod chess;
 mod advanced_stats;
+mod advanced_stats_metrics;
 mod db;
 mod engine;
 mod error;
@@ -134,6 +135,8 @@ fn main() {
             advanced_stats::review_single_game,
             advanced_stats::review_game_batch,
             advanced_stats::set_review_job_state,
+            advanced_stats::get_reviewed_game_keys,
+            advanced_stats::get_advanced_stats_summary,
             cancel_analysis,
             stop_engine,
             kill_engine,

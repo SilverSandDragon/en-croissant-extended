@@ -32,3 +32,27 @@ Keep classification labels, symbols, and colors in `moveClassification.ts` so th
 - `review_game_batch` writes each successful game's evaluations transactionally and records engine failures in `review_queue`; it returns failed game IDs for the retry control. A fresh run row is created per submitted chunk.
 - The opt-in `review_positions_runs_against_stockfish_when_path_is_set` test launches the locally supplied Stockfish binary at depth 10. Set `STOCKFISH_TEST_PATH` to run it; without that variable it exits without launching an engine. The test only reviews a short opening line, not a large database.
 - Review runs record engine path/name/options, budget kind/value, and rules version so results can be interpreted and invalidated deliberately when rules change.
+
+## Real metrics and summary (Stage 3)
+
+- `src-tauri/src/advanced_stats_metrics.rs` holds pure, UI-independent Stage 3 calculations:
+  - `build_ply_fens` computes the exact FEN for every ply (`0..=moves.len()`), fixing the Stage 2 bug where the game's starting FEN was saved on every ply.
+  - `REVIEW_RULES_VERSION` is bumped to `2` and `score_perspective` is recorded explicitly as `"white"` (matching `chess.rs::parse_uci_attrs`, where Black-to-move engine scores are inverted to White's perspective). `METRICS_RULES_VERSION` is `1`.
+  - `resolve_mate_score` resolves `mate 0` from the actual position FEN, and `normalize_score_for_color`, `win_chance`, `move_accuracy`, `move_cp_loss`, and `harmonic_mean` mirror `src/utils/score.ts` and `src/utils/misc.ts`.
+  - `get_game_phases` and `phase_for_ply_index` mirror `src/utils/phase.ts` and `src/utils/chess.ts` (Lichess Divider boundaries).
+  - `aggregate_reviewed_games` computes move-weighted overall accuracy/ACPL, opening/middlegame/endgame accuracy/ACPL (White, Black, Combined), chronological daily move-weighted series (`dailyTrend`), and per-game accuracy trends.
+- `src-tauri/src/chess.rs::review_positions`:
+  - Canonicalizes the starting FEN with `Fen::from_position(..., EnPassantMode::Legal)` before spawning or querying Stockfish (fixes stray trailing `/` FENs accepted by `shakmaty`/`chessops` but rejected fatally by Stockfish 19, while leaving `game_fingerprint` untouched).
+  - Handles terminal positions (checkmate/stalemate/insufficient material) directly with White-perspective scores and skips `lowerbound`/`upperbound` UCI info lines.
+- `src-tauri/src/db/mod.rs::get_database_game_dates` queries game IDs, results (`1-0`, `1/2-1/2`, `0-1`, unknown), and played dates (`strftime(utc_timestamp, '%Y-%m-%d')`) directly from DuckDB without requiring re-analysis of existing review records.
+- `src-tauri/src/advanced_stats.rs`:
+  - `open_stats_database` migrates Stage 1/2 SQLite databases safely (adding `review_runs.score_perspective` if absent) and stores `schema_version`, `review_rules_version`, `metrics_rules_version`, and `score_perspective` in `stats_meta`.
+  - `get_advanced_stats_summary` accepts optional `start_date`/`end_date` filters (`YYYY-MM-DD`, inclusive), returns filtered W/D/L, overall/phase accuracy, `dailyTrend`, database-wide totals (`totalDatabaseGames`, `totalAnalyzedGames`), and date bounds (`earliestGameDate`, `latestGameDate`). Older `rules_version = 1` rows are flagged as stale rather than mixed in or skipped on refresh.
+  - `get_reviewed_game_keys` returns existing `(gameId, gameFingerprint)` pairs matching the current engine, depth, rules version, and score perspective in one query. `review_game_batch` also checks `needs_work` before creating a `review_runs` row so skipped batches never accumulate empty run records.
+- `src/components/advanced-stats/AdvancedStatsPage.tsx`:
+  - Provides a persisted timeframe filter (`7d`, `30d`, `90d`, `1y`, `all`; default `90d`) and plots move-weighted **Accuracy by Day** curves (`Combined` or `White & Black`) with formatted date ticks, auto-padded Y-axis domain, and sample-size hover tooltips.
+  - Loads `get_reviewed_game_keys` once per scan, pages DuckDB in 200-game scan batches (still submitting at most 20 unreviewed games per `review_game_batch` call at depth 10), skips PGN parsing and redundant `refreshSummary()` calls for already-reviewed games, and reports `up to date (N skipped)` when no new games need work.
+  - Tracks `cancelRequested`, `pauseRequested`, and `jobIdRef` via refs and sets them immediately before calling `set_review_job_state` (wrapped in `try/catch`) so Pause/Cancel work reliably even between chunks or during fast scans.
+  - Fixes flex height clipping around the progress card, and displays explicit `Not analyzed yet`, `Needs refresh (older rules)`, `Partial analysis`, and `Analyzed` states. Unimplemented Stage 4/5 categories (tactics, strategy proxies, brilliant heuristic, opening-book stats, endgame material families) display `—` / `Planned` instead of placeholder numbers.
+
+See `docs/stage-3-handoff.md` for full verification notes, known caveats, and the Stage 4 handoff checklist.

@@ -173,12 +173,41 @@ pub async fn review_positions(
     if depth == 0 {
         return Err(Error::NoMovesFound);
     }
+    // Canonicalize the starting FEN (e.g. strips stray trailing `/` accepted by
+    // shakmaty/chessops but rejected as a fatal error by Stockfish).
+    let start_pos = parse_fen_and_apply_moves(&fen, &[])?;
+    let canonical_fen = Fen::from_position(&start_pos, EnPassantMode::Legal);
+    let fen = canonical_fen.to_string();
     let mut engine = BaseEngine::spawn(engine_path).await?;
     engine.init_uci().await?;
     let mut reader = engine.take_reader().ok_or(Error::EngineDisconnected)?;
     let mut results = Vec::with_capacity(moves.len() + 1);
     for ply in 0..=moves.len() {
         let line = &moves[..ply];
+        let pos = parse_fen_and_apply_moves(&fen, line)?;
+        if pos.is_game_over() {
+            let value = if pos.is_checkmate() {
+                // White-perspective mate sentinel matching `parse_uci_attrs` / `resolve_mate_score`.
+                ScoreValue::Mate(if pos.turn() == Color::White { -1 } else { 1 })
+            } else {
+                ScoreValue::Cp(0)
+            };
+            results.push(BestMoves {
+                nodes: 0,
+                depth,
+                score: Score {
+                    value,
+                    wdl: None,
+                    lower_bound: None,
+                    upper_bound: None,
+                },
+                uci_moves: Vec::new(),
+                san_moves: Vec::new(),
+                multipv: 1,
+                nps: 0,
+            });
+            continue;
+        }
         engine.set_position(&fen, line).await?;
         engine.go(&GoMode::Depth(depth)).await?;
         let mut best: Option<BestMoves> = None;
@@ -186,7 +215,12 @@ pub async fn review_positions(
             let Some(message) = reader.next_line().await? else { return Err(Error::EngineDisconnected) };
             match parse_one(&message) {
                 UciMessage::Info(attrs) => {
-                    if let Ok(candidate) = parse_uci_attrs(attrs, &fen.parse()?, line) {
+                    if let Ok(candidate) = parse_uci_attrs(attrs, &canonical_fen, line) {
+                        if candidate.score.lower_bound == Some(true)
+                            || candidate.score.upper_bound == Some(true)
+                        {
+                            continue;
+                        }
                         if candidate.multipv == 1 && candidate.depth >= best.as_ref().map_or(0, |b| b.depth) {
                             best = Some(candidate);
                         }
