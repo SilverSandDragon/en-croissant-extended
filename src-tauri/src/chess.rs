@@ -609,12 +609,21 @@ async fn run_analysis(
             chess.play_unchecked(m);
             let current_pos = chess.clone();
             if !chess.is_game_over() {
+                let see_sac =
+                    crate::advanced_stats_insights::detect_brilliant_sacrifice(
+                        &previous_pos,
+                        m,
+                        previous_pos.turn(),
+                    ) >= 2;
+                let underpromo =
+                    matches!(m.promotion(), Some(Role::Knight | Role::Bishop | Role::Rook));
                 let prev_eval = naive_eval(&previous_pos);
                 let cur_eval = -naive_eval(&current_pos);
+                let real_sac = see_sac || underpromo || prev_eval > cur_eval + 200;
                 fens.push((
                     Fen::from_position(&current_pos, EnPassantMode::Legal),
                     options.moves.clone().into_iter().take(i + 1).collect(),
-                    prev_eval > cur_eval + 100,
+                    real_sac,
                 ));
             }
             Ok(())

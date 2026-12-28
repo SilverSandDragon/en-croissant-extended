@@ -111,15 +111,15 @@ export function getAnnotation(
             getWinChance(scores.prevCP) - getWinChance(scores.nextCP) > 10 &&
             move === prevMoves[0].sanMoves[0]
         ) {
-            const scores = normalizeScores(
+            const prevEval = normalizeScores(
                 prevprev || { type: "cp", value: 0 },
                 prevMoves[0].score.value,
                 color,
             );
-            if (is_sacrifice) {
+            if (is_sacrifice && nextCP >= 0 && prevEval.prevCP >= -150 && prevEval.prevCP <= 500) {
                 return "!!";
             }
-            if (getWinChance(scores.nextCP) - getWinChance(scores.prevCP) > 5) {
+            if (getWinChance(prevEval.nextCP) - getWinChance(prevEval.prevCP) > 5) {
                 return "!";
             }
         } else if (is_sacrifice && nextCP > -200) {

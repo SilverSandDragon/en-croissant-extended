@@ -9,6 +9,7 @@ export default function SettingsSwitch({ atom }: { atom: PrimitiveAtom<boolean> 
     <Switch
       onLabel={t("Common.On")}
       offLabel={t("Common.Off")}
+      withThumbIndicator={false}
       size="lg"
       checked={checked}
       onChange={(event) => setChecked(event.currentTarget.checked)}

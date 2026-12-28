@@ -5,6 +5,7 @@
 
 mod chess;
 mod advanced_stats;
+mod advanced_stats_insights;
 mod advanced_stats_metrics;
 mod advanced_stats_tactics;
 mod db;
@@ -140,6 +141,8 @@ fn main() {
             advanced_stats::get_advanced_stats_summary,
             advanced_stats::get_tactics_summary,
             advanced_stats::compute_tactics_stats,
+            advanced_stats::get_insights_summary,
+            advanced_stats::compute_insights_stats,
             cancel_analysis,
             stop_engine,
             kill_engine,
@@ -182,6 +185,7 @@ fn main() {
             download_file,
             get_tournaments,
             get_db_info,
+            db::get_db_game,
             get_games,
             search_position,
             get_players,

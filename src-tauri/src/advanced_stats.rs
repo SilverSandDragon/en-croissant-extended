@@ -1,4 +1,8 @@
 //! Persistent records for bulk game review. Kept separate from user game databases.
+use crate::advanced_stats_insights::{
+    aggregate_insights, classify_sacrifice_type, compute_game_insights, BrilliantMoveItem,
+    ComputedGameInsights, InsightsPlyInput, InsightsSummary, INSIGHTS_RULES_VERSION,
+};
 use crate::advanced_stats_metrics::{
     aggregate_reviewed_games, build_ply_fens, AdvancedStatsSummary, DatabaseWdl, GameEvalRecord,
     PlyEvalRecord, METRICS_RULES_VERSION, REVIEW_RULES_VERSION, SCORE_PERSPECTIVE,
@@ -217,6 +221,35 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
            computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
            PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, rules_version)
          );
+         CREATE TABLE IF NOT EXISTS game_insights (
+           source_database TEXT NOT NULL,
+           game_id INTEGER NOT NULL,
+           game_fingerprint TEXT NOT NULL,
+           run_id INTEGER NOT NULL REFERENCES review_runs(id),
+           rules_version INTEGER NOT NULL,
+           payload_json TEXT NOT NULL,
+           computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, rules_version)
+         );
+         CREATE TABLE IF NOT EXISTS brilliant_candidates (
+           source_database TEXT NOT NULL,
+           game_id INTEGER NOT NULL,
+           game_fingerprint TEXT NOT NULL,
+           run_id INTEGER NOT NULL REFERENCES review_runs(id),
+           ply INTEGER NOT NULL,
+           rules_version INTEGER NOT NULL,
+           mover TEXT NOT NULL CHECK (mover IN ('white','black')),
+           fen TEXT NOT NULL,
+           move_uci TEXT NOT NULL,
+           pv_uci TEXT NOT NULL,
+           eval_before_cp INTEGER NOT NULL,
+           eval_after_cp INTEGER NOT NULL,
+           sacrifice_value INTEGER NOT NULL,
+           result TEXT NOT NULL,
+           PRIMARY KEY (source_database, game_id, game_fingerprint, run_id, ply, rules_version)
+         );
+         CREATE INDEX IF NOT EXISTS brilliant_lookup
+           ON brilliant_candidates(source_database, rules_version, game_id);
          COMMIT;",
     )?;
     // Upgrade Stage 1/2 databases transparently before writing metadata.
@@ -250,6 +283,11 @@ pub fn open_stats_database(path: &Path) -> Result<Connection> {
         "INSERT INTO stats_meta(key, value) VALUES ('tactics_rules_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [TACTICS_RULES_VERSION.to_string()],
+    )?;
+    connection.execute(
+        "INSERT INTO stats_meta(key, value) VALUES ('insights_rules_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [INSIGHTS_RULES_VERSION.to_string()],
     )?;
     Ok(connection)
 }
@@ -1444,6 +1482,397 @@ pub async fn compute_tactics_stats(
             depth,
             start_clone.as_deref(),
             end_clone.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub fn compute_missing_insights_in_db(
+    connection: &mut Connection,
+    source_database: &str,
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+) -> Result<u32> {
+    let latest = collect_latest_reviewed_games(
+        connection,
+        source_database,
+        engine_path_filter,
+        depth_filter,
+    )?;
+    if latest.is_empty() {
+        return Ok(0);
+    }
+
+    let mut already_done: HashSet<(i64, String, i64)> = HashSet::new();
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id
+             FROM game_insights
+             WHERE source_database = ?1 AND rules_version = ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, INSIGHTS_RULES_VERSION],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        for row in rows {
+            already_done.insert(row?);
+        }
+    }
+
+    let mut pending: HashMap<(i64, String, i64), (String, Vec<InsightsPlyInput>)> = HashMap::new();
+    for info in latest.values() {
+        let key = (info.game_id, info.game_fingerprint.clone(), info.run_id);
+        if !already_done.contains(&key) {
+            pending.insert(key, (info.result.clone(), Vec::new()));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, ply, fen, played_uci, best_uci, pv_uci, eval_cp, mate_in
+             FROM reviewed_plies
+             WHERE source_database = ?1
+             ORDER BY game_id ASC, run_id ASC, ply ASC",
+        )?;
+        let rows = stmt.query_map([source_database], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<i32>>(8)?,
+                row.get::<_, Option<i32>>(9)?,
+            ))
+        })?;
+        for row in rows {
+            let (game_id, fp, run_id, ply, fen, played_uci, best_uci, pv_uci, eval_cp, mate_in) =
+                row?;
+            if let Some((_, plies)) = pending.get_mut(&(game_id, fp, run_id)) {
+                plies.push(InsightsPlyInput {
+                    ply,
+                    fen,
+                    played_uci,
+                    best_uci,
+                    pv_uci,
+                    eval_cp,
+                    mate_in,
+                });
+            }
+        }
+    }
+
+    let computed_games = pending.len() as u32;
+    let tx = connection.transaction()?;
+    {
+        let mut ins_game = tx.prepare(
+            "INSERT OR REPLACE INTO game_insights(
+                source_database, game_id, game_fingerprint, run_id, rules_version, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut del_brill = tx.prepare(
+            "DELETE FROM brilliant_candidates
+             WHERE source_database = ?1 AND game_id = ?2 AND game_fingerprint = ?3
+               AND run_id = ?4 AND rules_version = ?5",
+        )?;
+        let mut ins_brill = tx.prepare(
+            "INSERT OR REPLACE INTO brilliant_candidates(
+                source_database, game_id, game_fingerprint, run_id, ply, rules_version,
+                mover, fen, move_uci, pv_uci, eval_before_cp, eval_after_cp, sacrifice_value, result
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        for ((game_id, fp, run_id), (result, plies)) in pending {
+            let (insights, brilliants) = compute_game_insights(&result, &plies);
+            let payload_json = serde_json::to_string(&insights).unwrap_or_default();
+            ins_game.execute(rusqlite::params![
+                source_database,
+                game_id,
+                fp,
+                run_id,
+                INSIGHTS_RULES_VERSION,
+                payload_json
+            ])?;
+            del_brill.execute(rusqlite::params![
+                source_database,
+                game_id,
+                fp,
+                run_id,
+                INSIGHTS_RULES_VERSION
+            ])?;
+            for b in brilliants {
+                let mover_str = if b.mover == shakmaty::Color::White {
+                    "white"
+                } else {
+                    "black"
+                };
+                ins_brill.execute(rusqlite::params![
+                    source_database,
+                    game_id,
+                    fp,
+                    run_id,
+                    b.ply,
+                    INSIGHTS_RULES_VERSION,
+                    mover_str,
+                    b.fen,
+                    b.move_uci,
+                    b.pv_uci,
+                    b.eval_before_cp,
+                    b.eval_after_cp,
+                    b.sacrifice_value,
+                    b.result
+                ])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(computed_games)
+}
+
+pub fn build_insights_summary_from_db(
+    connection: &Connection,
+    source_database: &str,
+    stats_path: &str,
+    game_dates: &[GameDateResult],
+    engine_path_filter: Option<&str>,
+    depth_filter: Option<u32>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    structure_filter: &str,
+    sacrifice_filter: &str,
+) -> Result<InsightsSummary> {
+    let (_, date_by_id, _, _, _) = summarize_game_dates(game_dates, start_date, end_date);
+    let latest = collect_latest_reviewed_games(
+        connection,
+        source_database,
+        engine_path_filter,
+        depth_filter,
+    )?;
+
+    let mut cached_by_key: HashMap<(i64, String, i64), ComputedGameInsights> = HashMap::new();
+    {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, payload_json
+             FROM game_insights
+             WHERE source_database = ?1 AND rules_version = ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, INSIGHTS_RULES_VERSION],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (gid, fp, rid, payload) = row?;
+            if let Ok(parsed) = serde_json::from_str::<ComputedGameInsights>(&payload) {
+                cached_by_key.insert((gid, fp, rid), parsed);
+            }
+        }
+    }
+
+    let mut total_reviewed_games = 0u32;
+    let mut analyzed_games = 0u32;
+    let mut selected_keys: HashSet<(i64, String, i64)> = HashSet::new();
+    let mut filtered_games: Vec<(i64, ComputedGameInsights)> = Vec::new();
+    for info in latest.values() {
+        let key = (info.game_id, info.game_fingerprint.clone(), info.run_id);
+        total_reviewed_games += 1;
+        if let Some(ins) = cached_by_key.get(&key) {
+            analyzed_games += 1;
+            let game_date = date_by_id.get(&info.game_id).and_then(|d| d.as_deref());
+            if date_in_range(game_date, start_date, end_date) {
+                selected_keys.insert(key);
+                filtered_games.push((info.game_id, ins.clone()));
+            }
+        }
+    }
+
+    let mut brilliants = Vec::new();
+    if !selected_keys.is_empty() {
+        let mut stmt = connection.prepare(
+            "SELECT game_id, game_fingerprint, run_id, ply, mover, fen, move_uci, pv_uci,
+                    eval_before_cp, eval_after_cp, sacrifice_value, result
+             FROM brilliant_candidates
+             WHERE source_database = ?1 AND rules_version = ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![source_database, INSIGHTS_RULES_VERSION],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i32>(8)?,
+                    row.get::<_, i32>(9)?,
+                    row.get::<_, i32>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (gid, fp, rid, ply, mover, fen, move_uci, pv_uci, eb, ea, sac, result) = row?;
+            if selected_keys.contains(&(gid, fp, rid)) {
+                let sacrifice_type = classify_sacrifice_type(&fen, &move_uci);
+                brilliants.push(BrilliantMoveItem {
+                    game_id: gid,
+                    ply,
+                    mover,
+                    fen,
+                    move_uci,
+                    pv_uci,
+                    eval_before_cp: eb,
+                    eval_after_cp: ea,
+                    sacrifice_value: sac,
+                    sacrifice_type,
+                    result,
+                    game_date: date_by_id.get(&gid).cloned().flatten(),
+                });
+            }
+        }
+    }
+
+    Ok(aggregate_insights(
+        &filtered_games,
+        brilliants,
+        structure_filter,
+        sacrifice_filter,
+        source_database.to_string(),
+        stats_path.to_string(),
+        start_date.map(|s| s.to_string()),
+        end_date.map(|s| s.to_string()),
+        analyzed_games,
+        total_reviewed_games,
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_insights_summary(
+    source_database: String,
+    stats_path: String,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    structure_filter: Option<String>,
+    sacrifice_filter: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> std::result::Result<InsightsSummary, String> {
+    let start = start_date.filter(|s| !s.is_empty());
+    let end = end_date.filter(|s| !s.is_empty());
+    let sf = structure_filter.unwrap_or_else(|| "all".to_string());
+    let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        return Ok(aggregate_insights(
+            &[],
+            Vec::new(),
+            &sf,
+            &brf,
+            source_database,
+            stats_path,
+            start,
+            end,
+            0,
+            0,
+        ));
+    }
+    let game_dates =
+        get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
+    let connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+    build_insights_summary_from_db(
+        &connection,
+        &source_database,
+        &stats_path,
+        &game_dates,
+        engine_path.as_deref(),
+        depth,
+        start.as_deref(),
+        end.as_deref(),
+        &sf,
+        &brf,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn compute_insights_stats(
+    source_database: String,
+    stats_path: String,
+    engine_path: Option<String>,
+    depth: Option<u32>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    structure_filter: Option<String>,
+    sacrifice_filter: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> std::result::Result<InsightsSummary, String> {
+    let start = start_date.filter(|s| !s.is_empty());
+    let end = end_date.filter(|s| !s.is_empty());
+    let sf = structure_filter.unwrap_or_else(|| "all".to_string());
+    let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
+    let stats_file = PathBuf::from(&stats_path);
+    if !stats_file.exists() {
+        return Ok(aggregate_insights(
+            &[],
+            Vec::new(),
+            &sf,
+            &brf,
+            source_database,
+            stats_path,
+            start,
+            end,
+            0,
+            0,
+        ));
+    }
+    let game_dates =
+        get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
+    let source_clone = source_database.clone();
+    let stats_clone = stats_path.clone();
+    let engine_clone = engine_path.clone();
+    let start_clone = start.clone();
+    let end_clone = end.clone();
+    let sf_clone = sf.clone();
+    let brf_clone = brf.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
+        compute_missing_insights_in_db(
+            &mut connection,
+            &source_clone,
+            engine_clone.as_deref(),
+            depth,
+        )
+        .map_err(|e| e.to_string())?;
+        build_insights_summary_from_db(
+            &connection,
+            &source_clone,
+            &stats_clone,
+            &game_dates,
+            engine_clone.as_deref(),
+            depth,
+            start_clone.as_deref(),
+            end_clone.as_deref(),
+            &sf_clone,
+            &brf_clone,
         )
         .map_err(|e| e.to_string())
     })

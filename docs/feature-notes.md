@@ -69,3 +69,24 @@ See `docs/stage-3-handoff.md` for full verification notes, known caveats, and th
 - `src/components/advanced-stats/AdvancedStatsPage.tsx` connects the **Tactics** tab (`Found` / `Allowed` toggle, conversion rates, White/Black breakdowns, `Tactics v1` + `Heuristic estimate` badges, and **Calculate tactics** button). `Brilliant sacrifices` remains marked `Planned` for Stage 5.
 
 See `docs/stage-4-handoff.md` for live verification counts, known caveats, and the Stage 5 handoff checklist.
+
+## Openings, Endgames, Strategy, and Brilliant Moves (Stage 5)
+
+- `src-tauri/src/opening.rs::lookup_opening_by_fen` adds an O(1) `HashMap` lookup over En Croissant's embedded ECO TSV tables (`a.tsv`–`e.tsv` + `frc.tsv`) keyed by the first 4 FEN fields so transpositions match.
+- `src-tauri/src/advanced_stats_insights.rs` (`INSIGHTS_RULES_VERSION = 3`) computes all remaining tabs purely from saved `reviewed_plies` (no Stockfish re-run) and stores additive `(count, sum_inv, sum_cpl)` harmonic-mean accumulators per game so timeframe, opening, and structure filters remain exact:
+  - **Openings**: consecutive book moves, opening mistakes (`>= 100 cp` or `>= 10%` win-chance loss within book length + 2 plies), opening accuracy, and performance grouped by opening family (stripping `: variation` suffixes).
+  - **Endgames**: conversion outcomes from better/equal/worse starting eval (`|eval| >= 150 cp`) and accuracy by material family (`king_and_pawn`, `rook_and_pawn`, `queen`, `other`).
+  - **Strategy**: 6 transparent position-proxy indicators (`active_piece`, `attacking`, `defending`, `overall`, `pawn_structure`, `space_advantage`) with an `All / Open / Semi-Open / Closed` pawn-structure filter based on remaining central (`d`/`e`) pawns near move 10.
+  - **Brilliant Moves & Underpromotions**:
+    - `v2` replaced naive material deltas with legal-capture Static Exchange Evaluation (`see_gain_on_square`, king value `100`) so protected pieces near the enemy king are never flagged as sacrifices.
+    - `v3` adds engine-best underpromotion detection (`=N`, `=B`, `=R`, including stalemate-avoiding and checkmating moves from any winning eval) alongside piece sacrifices (`cpl <= 25`, `eval >= 0.00`, `-150 <= prev_cp <= 500`, `ply >= 8`). Explicitly labeled `Heuristic · MultiPV=1` because uniqueness vs the 2nd-best move requires `MultiPV=2`.
+    - `classify_sacrifice_type` labels each candidate on the fly from `(fen, move_uci)` without schema changes (`Queen sacrifice`, `Rook sacrifice`, `Exchange sacrifice`, `Bishop sacrifice`, `Knight sacrifice`, `Pawn sacrifice`, `Underpromotion`), and `aggregate_insights` returns `brilliant_type_counts` before filtering/truncating to 60.
+- `src-tauri/src/chess.rs::run_analysis` and `src/utils/score.ts::getAnnotation` reuse the same SEE sacrifice check (`>= 2`), include underpromotions as brilliant candidates in regular `MultiPV=2` Game Review, raise the fallback naive-eval drop to `> 200`, and guard `"!!"` against losing/already-crushing positions.
+- `src-tauri/src/advanced_stats.rs` caches results in `game_insights` and `brilliant_candidates` keyed by `INSIGHTS_RULES_VERSION`, keeping `REVIEW_RULES_VERSION = 2` and `TACTICS_RULES_VERSION = 1` intact, and exposes `get_insights_summary` and `compute_insights_stats` (with optional `structureFilter` and `sacrificeFilter`).
+- `src-tauri/src/db/mod.rs::get_db_game` fetches a full `NormalizedGame` by ID for opening games directly from Brilliant Moves.
+- `src/components/advanced-stats/AdvancedStatsPage.tsx` and `src/components/advanced-stats/BrilliantBoard.module.css` connect **Openings**, **Endgames**, **Strategy**, and **Brilliant Moves** (total count badge, category filter bar hiding zero-count categories, color-coded sacrifice/promo badges, native 2D/3D `Chessground` previews showing the post-move position with teal `lastMove`, origin→dest arrow, and `!!` `MoveClassBadge`, plus a **View game** button opening the Board tab at `ply + 1`). Also displays live Brilliant sacrifice counts on the **Tactics** tab.
+- **Additional UI fixes included in this stage**:
+  - `src/components/common/EvalChart.tsx`: added a hover `<Tooltip>` on the disabled **WDL** segment explaining that `UCI_ShowWDL` must be enabled in engine settings.
+  - `src/components/settings/FontSizeSlider.tsx`, `src/components/settings/SettingsSwitch.tsx`, `src/styles/global.css`, `index.html`: fixed Windows WebView2 Mantine v9 Switch thumb/label positioning (where LightningCSS `:not(:lang(...))` logical-property rewrites left the thumb stuck over `ON`) and overlapping Slider marks.
+
+See `docs/stage-5-handoff.md` for live verification counts, known caveats, and follow-up ideas.

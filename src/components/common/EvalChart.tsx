@@ -8,6 +8,7 @@ import {
   SegmentedControl,
   Stack,
   Text,
+  Tooltip,
   useMantineTheme,
 } from "@mantine/core";
 import equal from "fast-deep-equal";
@@ -205,7 +206,15 @@ function EvalChart(props: EvalChartProps) {
                 value: "WDL",
                 disabled: isWDLDisabled,
                 label: isWDLDisabled ? (
-                  <span aria-label={`WDL: ${t("Board.Analysis.EnableWDL")}`}>WDL</span>
+                  <Tooltip
+                    label={t("Board.Analysis.EnableWDL")}
+                    multiline
+                    w={240}
+                    withArrow
+                    position="bottom-end"
+                  >
+                    <span aria-label={`WDL: ${t("Board.Analysis.EnableWDL")}`}>WDL</span>
+                  </Tooltip>
                 ) : (
                   "WDL"
                 ),

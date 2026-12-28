@@ -777,6 +777,48 @@ fn parse_normalized_game(row: &duckdb::Row) -> duckdb::Result<NormalizedGame> {
 
 #[tauri::command]
 #[specta::specta]
+pub async fn get_db_game(
+    file: PathBuf,
+    game_id: i64,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<NormalizedGame>, Error> {
+    let db_pool = get_duckdb_pool(&state, &file)?;
+    tokio::task::spawn_blocking(move || {
+        let db = db_pool.get()?;
+        let sql = "SELECT
+                id,
+                event,
+                site,
+                strftime(utc_timestamp, '%Y.%m.%d') AS date,
+                strftime(utc_timestamp, '%H:%M:%S') AS time,
+                round,
+                fen,
+                white,
+                black,
+                white_rating,
+                black_rating,
+                white_title,
+                black_title,
+                result,
+                movedata,
+                annotations,
+                time_control,
+                ply_count
+            FROM games
+            WHERE id = ?
+            LIMIT 1";
+        match db.query_row(sql, params![game_id], parse_normalized_game) {
+            Ok(game) => Ok(Some(game)),
+            Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_games(
     file: PathBuf,
     query: GameQuery,

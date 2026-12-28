@@ -1,0 +1,30 @@
+.boardWrap {
+  width: 100%;
+  position: relative;
+}
+
+.boardWrap2d {
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  border-radius: 4px;
+}
+
+.boardWrap3d {
+  aspect-ratio: 1024 / 958;
+  margin-top: 9%;
+  overflow: visible;
+}
+
+/* Override Chessground's inline padding-bottom + content-box height:100% double-sizing in cards */
+.boardWrap3d :global(.is3d.cg-wrap) {
+  box-sizing: border-box !important;
+  padding-bottom: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.boardWrap3d :global(.is3d.cg-wrap piece) {
+  background-size: contain !important;
+  background-position: bottom center !important;
+  background-repeat: no-repeat !important;
+}

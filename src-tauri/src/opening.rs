@@ -1,6 +1,7 @@
 use log::info;
 use serde::{Deserialize, Serialize};
 use shakmaty::{fen::Fen, san::San, Chess, EnPassantMode, Position, Setup};
+use std::collections::HashMap;
 
 use lazy_static::lazy_static;
 use specta::Type;
@@ -79,6 +80,21 @@ pub fn get_opening_from_setup(setup: Setup) -> Result<String, Error> {
         .find(|o| o.setup == setup)
         .map(|o| o.name.clone())
         .ok_or_else(|| Error::NoOpeningFound)
+}
+
+fn fen_position_key(fen: &str) -> Option<String> {
+    let mut parts = fen.split_whitespace();
+    let board = parts.next()?;
+    let turn = parts.next().unwrap_or("w");
+    let castling = parts.next().unwrap_or("-");
+    let ep = parts.next().unwrap_or("-");
+    Some(format!("{board} {turn} {castling} {ep}"))
+}
+
+/// Fast O(1) lookup of `(eco, opening_name)` by position (ignoring move clocks so transpositions match).
+pub fn lookup_opening_by_fen(fen: &str) -> Option<(String, String)> {
+    let key = fen_position_key(fen)?;
+    OPENING_MAP.get(&key).cloned()
 }
 
 #[tauri::command]
@@ -165,6 +181,22 @@ lazy_static! {
             });
         }
         positions
+    };
+
+    static ref OPENING_MAP: HashMap<String, (String, String)> = {
+        let mut map = HashMap::with_capacity(OPENINGS.len());
+        for opening in OPENINGS.iter() {
+            if opening._eco == "Extra" && opening.name == "Empty Board" {
+                continue;
+            }
+            if let Ok(fen) = Fen::try_from_setup(opening.setup.clone()) {
+                if let Some(key) = fen_position_key(&fen.to_string()) {
+                    map.entry(key)
+                        .or_insert_with(|| (opening._eco.clone(), opening.name.clone()));
+                }
+            }
+        }
+        map
     };
 }
 

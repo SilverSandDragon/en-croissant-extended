@@ -56,3 +56,30 @@ body {
 .mantine-ScrollArea-viewport {
   overscroll-behavior: none;
 }
+
+/* Fix Mantine v9 Switch thumb + ON/OFF label positioning and Slider mark positioning on Windows WebView2 */
+.mantine-Switch-thumb {
+  left: var(--switch-track-label-padding) !important;
+  right: auto !important;
+  transition: left 150ms ease !important;
+}
+
+.mantine-Switch-input:checked + .mantine-Switch-track > .mantine-Switch-thumb {
+  left: calc(100% - var(--switch-thumb-size) - var(--switch-track-label-padding)) !important;
+}
+
+.mantine-Switch-input:checked + .mantine-Switch-track > .mantine-Switch-trackLabel {
+  margin-left: 0 !important;
+  margin-right: calc(var(--switch-thumb-size) + var(--switch-track-label-padding)) !important;
+  color: var(--mantine-color-white) !important;
+}
+
+.mantine-Switch-input:not(:checked) + .mantine-Switch-track > .mantine-Switch-trackLabel {
+  margin-left: calc(var(--switch-thumb-size) + var(--switch-track-label-padding)) !important;
+  margin-right: 0 !important;
+}
+
+.mantine-Slider-markWrapper {
+  left: calc(var(--mark-offset, 0%) - var(--slider-size) / 2) !important;
+  right: auto !important;
+}

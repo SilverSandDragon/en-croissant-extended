@@ -27,19 +27,28 @@ import {
   IconRefresh,
   IconStar,
   IconStarFilled,
+  IconZoomCheck,
 } from "@tabler/icons-react";
+import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { appDataDir, join } from "@tauri-apps/api/path";
-import { makeUci } from "chessops";
+import { makeUci, parseUci } from "chessops";
+import { makeFen } from "chessops/fen";
 import { parsePgn } from "chessops/pgn";
 import { parseSan } from "chessops/san";
-import { useAtomValue } from "jotai";
+import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import useSWR from "swr";
-import { enginesAtom } from "@/state/atoms";
+import { activeTabAtom, enginesAtom, is3dAtom, tabsAtom } from "@/state/atoms";
+import type { NormalizedGame } from "@/bindings";
+import { createTab } from "@/utils/tabs";
 import { positionFromFen } from "@/utils/chessops";
 import { getDatabases, query_games, type SuccessDatabaseInfo } from "@/utils/db";
+import { Chessground } from "@/chessground/Chessground";
+import { MoveClassBadge } from "@/components/common/MoveClassMarker";
+import type { Key } from "@lichess-org/chessground/types";
+import brilliantStyles from "./BrilliantBoard.module.css";
 
 const REVIEW_CHUNK_SIZE = 20;
 const SCAN_PAGE_SIZE = 200;
@@ -250,6 +259,200 @@ const TACTIC_DISPLAY_ORDER: TacticalMotif[] = [
   "trapped_piece",
 ];
 
+type OpeningPerformanceRow = {
+  family: string;
+  games: number;
+  whiteWins: number;
+  draws: number;
+  blackWins: number;
+  whiteScorePct: number;
+  accuracy: number | null;
+  avgBookMoves: number;
+  avgOpeningMistakes: number;
+};
+
+type EndgameOutcomeBucket = {
+  label: string;
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  winPct: number | null;
+  holdPct: number | null;
+};
+
+type EndgameFamilyRow = {
+  family: string;
+  label: string;
+  games: number;
+  moveCount: number;
+  accuracy: number | null;
+  avgCpl: number | null;
+};
+
+type StrategyIndicatorRow = {
+  key: string;
+  label: string;
+  description: string;
+  accuracy: number | null;
+  avgCpl: number | null;
+  moveCount: number;
+};
+
+type BrilliantMoveItem = {
+  gameId: number;
+  ply: number;
+  mover: string;
+  fen: string;
+  moveUci: string;
+  pvUci: string;
+  evalBeforeCp: number;
+  evalAfterCp: number;
+  sacrificeValue: number;
+  sacrificeType: string;
+  result: string;
+  gameDate: string | null;
+};
+
+function sacrificeBadgeColor(sacrificeType: string): string {
+  switch (sacrificeType) {
+    case "Queen sacrifice":
+      return "grape";
+    case "Rook sacrifice":
+      return "orange";
+    case "Exchange sacrifice":
+      return "yellow";
+    case "Bishop sacrifice":
+    case "Knight sacrifice":
+      return "cyan";
+    case "Underpromotion":
+      return "pink";
+    default:
+      return "gray";
+  }
+}
+
+const BRILLIANT_CATEGORY_ORDER = [
+  "Queen sacrifice",
+  "Rook sacrifice",
+  "Exchange sacrifice",
+  "Bishop sacrifice",
+  "Knight sacrifice",
+  "Pawn sacrifice",
+  "Underpromotion",
+];
+
+type InsightsSummary = {
+  sourceDatabase: string;
+  statsPath: string;
+  insightsRulesVersion: number;
+  startDate: string | null;
+  endDate: string | null;
+  analyzedGames: number;
+  totalReviewedGames: number;
+  pendingGames: number;
+  filteredGames: number;
+  avgBookMoves: number | null;
+  avgOpeningMistakes: number | null;
+  openingAccuracy: number | null;
+  openingsByFamily: OpeningPerformanceRow[];
+  endgameGames: number;
+  endgameOutcomes: EndgameOutcomeBucket[];
+  endgameFamilies: EndgameFamilyRow[];
+  structureFilter: string;
+  structureCounts: Record<string, number>;
+  strategyIndicators: StrategyIndicatorRow[];
+  sacrificeFilter: string;
+  brilliantCount: number;
+  brilliantTypeCounts: Record<string, number>;
+  brilliantMoves: BrilliantMoveItem[];
+};
+
+function squarePercentPosition(sq: string, orientation: "white" | "black"): { left: string; top: string } | null {
+  if (sq.length < 2) return null;
+  const file = sq.charCodeAt(0) - 97;
+  const rank = Number(sq[1]) - 1;
+  if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
+  const col = orientation === "white" ? file : 7 - file;
+  const row = orientation === "white" ? 7 - rank : rank;
+  return {
+    left: `${(col + 1) * 12.5}%`,
+    top: `${row * 12.5}%`,
+  };
+}
+
+function BrilliantPreviewBoard({
+  fen,
+  moveUci,
+  mover,
+  is3d,
+}: {
+  fen: string;
+  moveUci: string;
+  mover: string;
+  is3d: boolean;
+}) {
+  const from = moveUci.slice(0, 2) as Key;
+  const to = moveUci.slice(2, 4) as Key;
+  const hasMove = from.length === 2 && to.length === 2;
+  const orientation = mover === "black" ? "black" : "white";
+
+  // Show the position AFTER the brilliant move with an arrow from origin -> destination
+  // and the `!!` badge on the destination square (matching Chess.com style).
+  const displayFen = useMemo(() => {
+    try {
+      const [pos] = positionFromFen(fen);
+      const mv = parseUci(moveUci);
+      if (pos && mv) {
+        pos.play(mv);
+        return makeFen(pos.toSetup());
+      }
+    } catch {
+      // Fall back to original FEN if move cannot be applied
+    }
+    return fen;
+  }, [fen, moveUci]);
+
+  const badgePos = useMemo(
+    () => (hasMove ? squarePercentPosition(to, orientation) : null),
+    [hasMove, to, orientation],
+  );
+
+  return (
+    <div
+      className={`${brilliantStyles.boardWrap} ${is3d ? brilliantStyles.boardWrap3d : brilliantStyles.boardWrap2d}`}
+    >
+      <Chessground
+        key={`${displayFen}-${moveUci}-${is3d ? "3d" : "2d"}`}
+        fen={displayFen}
+        orientation={orientation}
+        coordinates={false}
+        viewOnly={true}
+        lastMove={hasMove ? [from, to] : undefined}
+        animation={{ enabled: false }}
+        drawable={{
+          enabled: false,
+          autoShapes: hasMove ? [{ orig: from, dest: to, brush: "green" }] : [],
+        }}
+      />
+      {badgePos && (
+        <div
+          style={{
+            position: "absolute",
+            left: badgePos.left,
+            top: badgePos.top,
+            transform: "translate(-85%, -10%)",
+            zIndex: 20,
+            pointerEvents: "none",
+          }}
+        >
+          <MoveClassBadge classification="brilliant" size={22} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 type ReviewGame = {
   id: number;
   fingerprint: string;
@@ -268,64 +471,6 @@ const categories = [
 ] as const;
 
 type CategoryId = (typeof categories)[number]["id"];
-
-const plannedSections: Record<
-  Exclude<CategoryId, "overview">,
-  { heading: string; stats: string[]; note: string }[]
-> = {
-  openings: [
-    {
-      heading: "Opening Stats",
-      stats: ["Average book moves", "Average opening mistakes"],
-      note: "Planned for opening book integration.",
-    },
-    {
-      heading: "Performance by Opening",
-      stats: ["Grouped by ECO / opening name"],
-      note: "Planned for opening book integration.",
-    },
-  ],
-  tactics: [
-    {
-      heading: "Tactics Stats",
-      stats: ["Brilliant sacrifices"],
-      note: "Planned for Stage 5 (requires MultiPV=2 sacrifice verification).",
-    },
-  ],
-  strategy: [
-    {
-      heading: "Strategy Indicators",
-      stats: [
-        "Active piece accuracy",
-        "Attacking accuracy",
-        "Defending accuracy",
-        "Overall strategic accuracy",
-        "Pawn structure accuracy",
-        "Space advantage accuracy",
-      ],
-      note: "Planned for Stage 5 transparent position indicators.",
-    },
-  ],
-  endgames: [
-    {
-      heading: "Endgame Win Percentage",
-      stats: ["From better position", "From worse position", "From equal position"],
-      note: "Planned for endgame outcome tracking.",
-    },
-    {
-      heading: "Endgame Accuracy by Theme",
-      stats: ["King and pawn endgames", "Rook and pawn endgames", "Queen endgames", "Other endgames"],
-      note: "Planned for material-family endgame grouping.",
-    },
-  ],
-  brilliant: [
-    {
-      heading: "Brilliant Moves",
-      stats: ["Brilliant sacrifices", "Only winning move"],
-      note: "Planned heuristic detector (strictly stricter than best move).",
-    },
-  ],
-};
 
 function fmtAccuracy(value: number | null | undefined): string {
   return value !== null && value !== undefined && Number.isFinite(value)
@@ -542,6 +687,13 @@ export default function AdvancedStatsPage() {
   const [tacticsComputing, setTacticsComputing] = useState(false);
   const [tacticsError, setTacticsError] = useState<string | null>(null);
   const tacticsRequestSeq = useRef(0);
+  const [structureFilter, setStructureFilter] = useState<string>("all");
+  const [sacrificeFilter, setSacrificeFilter] = useState<string>("all");
+  const [insightsSummary, setInsightsSummary] = useState<InsightsSummary | null>(null);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsComputing, setInsightsComputing] = useState(false);
+  const [insightsError, setInsightsError] = useState<string | null>(null);
+  const insightsRequestSeq = useRef(0);
   const [timeframe, setTimeframe] = useState<TimeframeKey>(() => {
     const saved = localStorage.getItem("advanced-stats-timeframe");
     if (saved && TIMEFRAME_OPTIONS.some((opt) => opt.value === saved)) {
@@ -572,8 +724,13 @@ export default function AdvancedStatsPage() {
       );
     }
   }, [usableDatabases, favorite, databaseFile]);
+  const navigate = useNavigate();
+  const [, setTabs] = useAtom(tabsAtom);
+  const setActiveTab = useSetAtom(activeTabAtom);
+  const [openingGameKey, setOpeningGameKey] = useState<string | null>(null);
   const database = usableDatabases.find((db) => db.file === databaseFile);
   const engines = useAtomValue(enginesAtom) ?? [];
+  const is3d = useAtomValue(is3dAtom);
   const engine = engines.find((item) => item.type === "local" && item.enabled !== false);
   const [jobId, setJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<{
@@ -686,6 +843,116 @@ export default function AdvancedStatsPage() {
       void refreshTacticsSummary(database?.file);
     }
   }, [selected, database?.file, engine, refreshTacticsSummary]);
+
+  const refreshInsightsSummary = useCallback(
+    async (dbFile: string | undefined = database?.file) => {
+      if (!dbFile) {
+        setInsightsSummary(null);
+        setInsightsError(null);
+        return;
+      }
+      const seq = ++insightsRequestSeq.current;
+      setInsightsLoading(true);
+      setInsightsError(null);
+      try {
+        const statsPath = await getStatsPath();
+        const enginePath = engine && engine.type === "local" ? engine.path : null;
+        const result = await invoke<InsightsSummary>("get_insights_summary", {
+          sourceDatabase: dbFile,
+          statsPath,
+          enginePath,
+          depth: enginePath ? REVIEW_DEPTH : null,
+          startDate,
+          endDate,
+          structureFilter,
+          sacrificeFilter,
+        });
+        if (seq === insightsRequestSeq.current) {
+          setInsightsSummary(result);
+        }
+      } catch (error) {
+        if (seq === insightsRequestSeq.current) {
+          setInsightsError(String(error));
+        }
+      } finally {
+        if (seq === insightsRequestSeq.current) {
+          setInsightsLoading(false);
+        }
+      }
+    },
+    [database?.file, engine, getStatsPath, startDate, endDate, structureFilter, sacrificeFilter],
+  );
+
+  useEffect(() => {
+    if (
+      selected === "openings" ||
+      selected === "endgames" ||
+      selected === "strategy" ||
+      selected === "brilliant" ||
+      selected === "tactics"
+    ) {
+      void refreshInsightsSummary(database?.file);
+    }
+  }, [selected, database?.file, engine, refreshInsightsSummary]);
+
+  async function openBrilliantGame(item: BrilliantMoveItem) {
+    if (!database) return;
+    const key = `${item.gameId}-${item.ply}`;
+    setOpeningGameKey(key);
+    try {
+      const game = await invoke<NormalizedGame | null>("get_db_game", {
+        file: database.file,
+        gameId: item.gameId,
+      });
+      if (!game) return;
+      await createTab({
+        tab: {
+          name: `${game.white} - ${game.black}`,
+          type: "analysis",
+        },
+        setTabs,
+        setActiveTab,
+        pgn: game.moves,
+        headers: game,
+        gameOrigin: {
+          kind: "database",
+          database: database.file,
+          gameId: game.id,
+        },
+        position: Array(item.ply + 1).fill(0),
+      });
+      void navigate({ to: "/" });
+    } catch (error) {
+      setInsightsError(String(error));
+    } finally {
+      setOpeningGameKey(null);
+    }
+  }
+
+  async function computeInsights() {
+    if (!database) return;
+    setInsightsComputing(true);
+    setInsightsError(null);
+    try {
+      const statsPath = await getStatsPath();
+      const enginePath = engine && engine.type === "local" ? engine.path : null;
+      const result = await invoke<InsightsSummary>("compute_insights_stats", {
+        sourceDatabase: database.file,
+        statsPath,
+        enginePath,
+        depth: enginePath ? REVIEW_DEPTH : null,
+        startDate,
+        endDate,
+        structureFilter,
+        sacrificeFilter,
+      });
+      setInsightsSummary(result);
+    } catch (error) {
+      setInsightsError(String(error));
+    } finally {
+      setInsightsComputing(false);
+    }
+  }
 
   async function computeTactics() {
     if (!database) return;
@@ -1131,6 +1398,7 @@ export default function AdvancedStatsPage() {
                   void mutate();
                   void refreshSummary(database?.file);
                   void refreshTacticsSummary(database?.file);
+                  void refreshInsightsSummary(database?.file);
                 }}
                 aria-label="Refresh databases and stats"
               >
@@ -1317,6 +1585,12 @@ export default function AdvancedStatsPage() {
                 {activeTimeframeLabel}
               </Badge>
             )}
+            {selected === "brilliant" && insightsSummary && insightsSummary.analyzedGames > 0 && (
+              <Badge variant="light" color="teal" size="lg">
+                {insightsSummary.brilliantCount.toLocaleString()} total brilliant{" "}
+                {insightsSummary.brilliantCount === 1 ? "move" : "moves"}
+              </Badge>
+            )}
           </Group>
 
           {summary &&
@@ -1411,10 +1685,10 @@ export default function AdvancedStatsPage() {
               </Stack>
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
-                Stages 3–4 populate real database W/D/L, overall accuracy/ACPL, opening /
-                middlegame / endgame accuracy, and heuristic tactical motifs (Found / Missed /
-                Allowed). Strategy indicators, brilliant-move heuristics, opening-book stats, and
-                rating estimates are planned for later stages.
+                All 5 stages implemented: database W/D/L, overall &amp; phase accuracy, daily
+                timeframe charts, tactical motif detectors (`Tactics v1`), opening-book stats,
+                endgame material families, transparent strategy indicators, and heuristic brilliant
+                candidates (`Insights v{insightsSummary?.insightsRulesVersion ?? 3}`).
               </Alert>
             </Stack>
           )}
@@ -1602,20 +1876,29 @@ export default function AdvancedStatsPage() {
                       );
                     })}
                     <Table.Tr>
-                      <Table.Td c="dimmed">Brilliant sacrifices</Table.Td>
+                      <Table.Td fw={500}>Brilliant sacrifices</Table.Td>
                       <Table.Td>
-                        <Badge size="xs" color="gray" variant="light">
-                          Planned
+                        <Badge
+                          size="xs"
+                          color={insightsSummary && insightsSummary.analyzedGames > 0 ? "teal" : "gray"}
+                          variant="light"
+                        >
+                          {insightsSummary && insightsSummary.analyzedGames > 0 ? "Est." : "—"}
                         </Badge>
                       </Table.Td>
-                      <Table.Td c="dimmed">—</Table.Td>
+                      <Table.Td c={insightsSummary && insightsSummary.brilliantCount > 0 ? "cyan.3" : "dimmed"} fw={600}>
+                        {insightsSummary && insightsSummary.analyzedGames > 0
+                          ? `${insightsSummary.brilliantCount.toLocaleString()} candidates`
+                          : "—"}
+                      </Table.Td>
                       <Table.Td>
                         <Accordion variant="default">
                           <Accordion.Item value="brilliant_sacrifices">
                             <Accordion.Control aria-label="Details for Brilliant sacrifices" />
                             <Accordion.Panel>
                               <Text size="xs" c="dimmed">
-                                Planned for Stage 5 (requires MultiPV=2 sacrifice verification).
+                                Heuristic engine-best sacrifices (`MultiPV=1` caveat). Open the
+                                Brilliant Moves tab to inspect candidate positions.
                               </Text>
                             </Accordion.Panel>
                           </Accordion.Item>
@@ -1636,99 +1919,419 @@ export default function AdvancedStatsPage() {
 
           {selected !== "overview" && selected !== "tactics" && (
             <Stack gap="md">
-              {(selected === "openings" || selected === "endgames") && (
-                <Card withBorder p="sm">
-                  <Stack gap="xs">
-                    <Stack gap={0}>
-                      <Text size="sm" fw={600}>
-                        {selected === "openings"
-                          ? "Opening Accuracy by Day"
-                          : "Endgame Accuracy by Day"}
-                      </Text>
-                      <Text size="xs" c="dimmed">
-                        Move-weighted daily harmonic mean · {activeTimeframeLabel} (
-                        {phaseChartData.length} {phaseChartData.length === 1 ? "day" : "days"})
-                      </Text>
-                    </Stack>
-                    {phaseChartData.length > 0 ? (
-                      <AreaChart
-                        h={210}
-                        data={phaseChartData}
-                        dataKey="date"
-                        xAxisProps={{
-                          tickFormatter: formatDayLabel,
-                          minTickGap: 64,
-                        }}
-                        yAxisProps={{ domain: phaseChartDomain, width: 38 }}
-                        tooltipProps={{
-                          content: ({ label, payload }) => (
-                            <DailyTooltip label={label} payload={payload} />
-                          ),
-                        }}
-                        series={[{ name: "Accuracy", color: "cyan.4" }]}
-                        curveType="monotone"
-                        withDots={phaseChartData.length <= 2}
-                        withLegend={false}
-                      />
-                    ) : (
-                      <Text size="sm" c="dimmed" py="lg" ta="center">
-                        No evaluated {selected === "openings" ? "opening" : "endgame"} moves in{" "}
-                        {activeTimeframeLabel.toLowerCase()}.
-                      </Text>
-                    )}
+              <Card withBorder p="sm">
+                <Group justify="space-between" wrap="wrap" gap="sm">
+                  <Stack gap={2}>
+                    <Group gap="xs">
+                      <Badge
+                        color={
+                          !insightsSummary || insightsSummary.analyzedGames === 0
+                            ? "gray"
+                            : insightsSummary.pendingGames > 0
+                              ? "blue"
+                              : "green"
+                        }
+                        variant="light"
+                      >
+                        {!insightsSummary || insightsSummary.analyzedGames === 0
+                          ? "Not calculated yet"
+                          : insightsSummary.pendingGames > 0
+                            ? `${insightsSummary.pendingGames.toLocaleString()} pending`
+                            : "Up to date"}
+                      </Badge>
+                      <Badge variant="outline" size="xs">
+                        Insights v{insightsSummary?.insightsRulesVersion ?? 1}
+                      </Badge>
+                      <Badge variant="outline" size="xs">
+                        {selected === "brilliant"
+                          ? "Heuristic · MultiPV=1"
+                          : selected === "strategy"
+                            ? "Position proxies"
+                            : "No Stockfish re-run"}
+                      </Badge>
+                    </Group>
+                    <Text size="xs" c="dimmed">
+                      {insightsSummary
+                        ? `${insightsSummary.analyzedGames.toLocaleString()} / ${insightsSummary.totalReviewedGames.toLocaleString()} reviewed games analyzed · ${insightsSummary.filteredGames.toLocaleString()} in ${activeTimeframeLabel.toLowerCase()}.`
+                        : "Computes opening-book, endgame family, strategy proxy, and brilliant candidate records from saved reviews."}
+                    </Text>
                   </Stack>
-                </Card>
+                  <Button
+                    size="xs"
+                    loading={insightsComputing || insightsLoading}
+                    disabled={!database || !insightsSummary || insightsSummary.totalReviewedGames === 0}
+                    onClick={() => void computeInsights()}
+                  >
+                    {insightsSummary && insightsSummary.pendingGames > 0
+                      ? `Calculate insights (${insightsSummary.pendingGames.toLocaleString()})`
+                      : "Recalculate insights"}
+                  </Button>
+                </Group>
+              </Card>
+
+              {insightsError && (
+                <Alert icon={<IconAlertCircle size={16} />} color="red" variant="light">
+                  Failed to load insights: {insightsError}
+                </Alert>
               )}
 
-              {plannedSections[selected].map((section, sectionIdx) => (
-                <Stack key={section.heading} gap="xs">
-                  <Group justify="space-between">
-                    <Title order={4}>{section.heading}</Title>
-                    {selected === "strategy" && (
-                      <SegmentedControl
-                        size="xs"
-                        data={["All", "Open", "Semi-Open", "Closed"]}
-                        disabled
-                      />
-                    )}
+              {selected === "openings" && (
+                <>
+                  <Card withBorder p="sm">
+                    <Stack gap="xs">
+                      <Stack gap={0}>
+                        <Text size="sm" fw={600}>
+                          Opening Accuracy by Day
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Move-weighted daily harmonic mean · {activeTimeframeLabel} (
+                          {phaseChartData.length} {phaseChartData.length === 1 ? "day" : "days"})
+                        </Text>
+                      </Stack>
+                      {phaseChartData.length > 0 ? (
+                        <AreaChart
+                          h={210}
+                          data={phaseChartData}
+                          dataKey="date"
+                          xAxisProps={{ tickFormatter: formatDayLabel, minTickGap: 64 }}
+                          yAxisProps={{ domain: phaseChartDomain, width: 38 }}
+                          tooltipProps={{
+                            content: ({ label, payload }) => (
+                              <DailyTooltip label={label} payload={payload} />
+                            ),
+                          }}
+                          series={[{ name: "Accuracy", color: "cyan.4" }]}
+                          curveType="monotone"
+                          withDots={phaseChartData.length <= 2}
+                          withLegend={false}
+                        />
+                      ) : (
+                        <Text size="sm" c="dimmed" py="lg" ta="center">
+                          No evaluated opening moves in {activeTimeframeLabel.toLowerCase()}.
+                        </Text>
+                      )}
+                    </Stack>
+                  </Card>
+
+                  <Stack gap="xs">
+                    <Title order={4}>Opening Stats</Title>
+                    <Paper withBorder>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Stat</Table.Th>
+                            <Table.Th w={90}>Status</Table.Th>
+                            <Table.Th w={110}>Value</Table.Th>
+                            <Table.Th w={90}>Details</Table.Th>
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {summary && (
+                            <LivePhaseRow label="Opening accuracy" split={summary.phases.opening} />
+                          )}
+                          <Table.Tr>
+                            <Table.Td fw={500}>Avg. number of book moves</Table.Td>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                color={insightsSummary?.avgBookMoves != null ? "green" : "gray"}
+                                variant="light"
+                              >
+                                {insightsSummary?.avgBookMoves != null ? "Real" : "—"}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td c={insightsSummary?.avgBookMoves != null ? "cyan.3" : "dimmed"} fw={600}>
+                              {insightsSummary?.avgBookMoves != null
+                                ? insightsSummary.avgBookMoves.toFixed(1)
+                                : "—"}
+                            </Table.Td>
+                            <Table.Td>
+                              <Accordion variant="default">
+                                <Accordion.Item value="avg_book">
+                                  <Accordion.Control aria-label="Details for Avg. book moves" />
+                                  <Accordion.Panel>
+                                    <Text size="xs" c="dimmed">
+                                      Average consecutive full moves matching En Croissant&apos;s
+                                      embedded ECO opening database (a.tsv–e.tsv + FRC).
+                                    </Text>
+                                  </Accordion.Panel>
+                                </Accordion.Item>
+                              </Accordion>
+                            </Table.Td>
+                          </Table.Tr>
+                          <Table.Tr>
+                            <Table.Td fw={500}>Avg. opening mistakes</Table.Td>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                color={insightsSummary?.avgOpeningMistakes != null ? "green" : "gray"}
+                                variant="light"
+                              >
+                                {insightsSummary?.avgOpeningMistakes != null ? "Real" : "—"}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td
+                              c={insightsSummary?.avgOpeningMistakes != null ? "cyan.3" : "dimmed"}
+                              fw={600}
+                            >
+                              {insightsSummary?.avgOpeningMistakes != null
+                                ? insightsSummary.avgOpeningMistakes.toFixed(2)
+                                : "—"}
+                            </Table.Td>
+                            <Table.Td>
+                              <Accordion variant="default">
+                                <Accordion.Item value="avg_mistakes">
+                                  <Accordion.Control aria-label="Details for Avg. opening mistakes" />
+                                  <Accordion.Panel>
+                                    <Text size="xs" c="dimmed">
+                                      Moves within book length + 2 plies losing &gt;= 100 cp or &gt;=
+                                      10% win chance.
+                                    </Text>
+                                  </Accordion.Panel>
+                                </Accordion.Item>
+                              </Accordion>
+                            </Table.Td>
+                          </Table.Tr>
+                        </Table.Tbody>
+                      </Table>
+                    </Paper>
+                  </Stack>
+
+                  <Stack gap="xs">
+                    <Title order={4}>Performance by Opening</Title>
+                    <Paper withBorder>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Opening</Table.Th>
+                            <Table.Th ta="right">Games</Table.Th>
+                            <Table.Th ta="right">White Score %</Table.Th>
+                            <Table.Th ta="right">Avg Book</Table.Th>
+                            <Table.Th ta="right">Accuracy</Table.Th>
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {insightsSummary && insightsSummary.openingsByFamily.length > 0 ? (
+                            insightsSummary.openingsByFamily.map((row) => (
+                              <Table.Tr key={row.family}>
+                                <Table.Td fw={500}>{row.family}</Table.Td>
+                                <Table.Td ta="right">{row.games.toLocaleString()}</Table.Td>
+                                <Table.Td ta="right">{row.whiteScorePct.toFixed(1)}%</Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  {row.avgBookMoves.toFixed(1)}
+                                </Table.Td>
+                                <Table.Td ta="right" fw={600} c="cyan.3">
+                                  {fmtAccuracy(row.accuracy)}
+                                </Table.Td>
+                              </Table.Tr>
+                            ))
+                          ) : (
+                            <Table.Tr>
+                              <Table.Td colSpan={5} ta="center" c="dimmed">
+                                Click Calculate insights to populate opening-family stats.
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                        </Table.Tbody>
+                      </Table>
+                    </Paper>
+                  </Stack>
+                </>
+              )}
+
+              {selected === "endgames" && (
+                <>
+                  <Card withBorder p="sm">
+                    <Stack gap="xs">
+                      <Stack gap={0}>
+                        <Text size="sm" fw={600}>
+                          Endgame Accuracy by Day
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Move-weighted daily harmonic mean · {activeTimeframeLabel} (
+                          {phaseChartData.length} {phaseChartData.length === 1 ? "day" : "days"})
+                        </Text>
+                      </Stack>
+                      {phaseChartData.length > 0 ? (
+                        <AreaChart
+                          h={210}
+                          data={phaseChartData}
+                          dataKey="date"
+                          xAxisProps={{ tickFormatter: formatDayLabel, minTickGap: 64 }}
+                          yAxisProps={{ domain: phaseChartDomain, width: 38 }}
+                          tooltipProps={{
+                            content: ({ label, payload }) => (
+                              <DailyTooltip label={label} payload={payload} />
+                            ),
+                          }}
+                          series={[{ name: "Accuracy", color: "cyan.4" }]}
+                          curveType="monotone"
+                          withDots={phaseChartData.length <= 2}
+                          withLegend={false}
+                        />
+                      ) : (
+                        <Text size="sm" c="dimmed" py="lg" ta="center">
+                          No evaluated endgame moves in {activeTimeframeLabel.toLowerCase()}.
+                        </Text>
+                      )}
+                    </Stack>
+                  </Card>
+
+                  <Stack gap="xs">
+                    <Title order={4}>Endgame Win Percentage</Title>
+                    <Paper withBorder>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Starting evaluation (|eval| &gt;= 1.50)</Table.Th>
+                            <Table.Th ta="right">Games</Table.Th>
+                            <Table.Th ta="right">Win %</Table.Th>
+                            <Table.Th ta="right">Hold % (W+D)</Table.Th>
+                            <Table.Th ta="right">W / D / L</Table.Th>
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {insightsSummary && insightsSummary.endgameGames > 0 ? (
+                            insightsSummary.endgameOutcomes.map((bucket) => (
+                              <Table.Tr key={bucket.label}>
+                                <Table.Td fw={500}>{bucket.label}</Table.Td>
+                                <Table.Td ta="right">{bucket.games.toLocaleString()}</Table.Td>
+                                <Table.Td ta="right" fw={600} c="cyan.3">
+                                  {fmtAccuracy(bucket.winPct)}
+                                </Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  {fmtAccuracy(bucket.holdPct)}
+                                </Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  {bucket.wins}/{bucket.draws}/{bucket.losses}
+                                </Table.Td>
+                              </Table.Tr>
+                            ))
+                          ) : (
+                            <Table.Tr>
+                              <Table.Td colSpan={5} ta="center" c="dimmed">
+                                Click Calculate insights to populate endgame conversion outcomes.
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                        </Table.Tbody>
+                      </Table>
+                    </Paper>
+                  </Stack>
+
+                  <Stack gap="xs">
+                    <Title order={4}>Endgame Accuracy by Theme</Title>
+                    <Paper withBorder>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Family</Table.Th>
+                            <Table.Th ta="right">Games</Table.Th>
+                            <Table.Th ta="right">Moves</Table.Th>
+                            <Table.Th ta="right">ACPL</Table.Th>
+                            <Table.Th ta="right">Accuracy</Table.Th>
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {summary && (
+                            <Table.Tr>
+                              <Table.Td fw={600}>Overall endgame accuracy</Table.Td>
+                              <Table.Td ta="right">
+                                {insightsSummary ? insightsSummary.endgameGames.toLocaleString() : "—"}
+                              </Table.Td>
+                              <Table.Td ta="right">
+                                {summary.phases.endgame.combined.moveCount.toLocaleString()}
+                              </Table.Td>
+                              <Table.Td ta="right" c="dimmed">
+                                {summary.phases.endgame.combined.avgCpl != null
+                                  ? summary.phases.endgame.combined.avgCpl.toFixed(1)
+                                  : "—"}
+                              </Table.Td>
+                              <Table.Td ta="right" fw={700} c="cyan.3">
+                                {fmtAccuracy(summary.phases.endgame.combined.accuracy)}
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                          {insightsSummary?.endgameFamilies.map((fam) => (
+                            <Table.Tr key={fam.family}>
+                              <Table.Td>{fam.label}</Table.Td>
+                              <Table.Td ta="right">{fam.games.toLocaleString()}</Table.Td>
+                              <Table.Td ta="right" c="dimmed">
+                                {fam.moveCount.toLocaleString()}
+                              </Table.Td>
+                              <Table.Td ta="right" c="dimmed">
+                                {fam.avgCpl != null ? fam.avgCpl.toFixed(1) : "—"}
+                              </Table.Td>
+                              <Table.Td ta="right" fw={600} c={fam.accuracy != null ? "cyan.3" : "dimmed"}>
+                                {fmtAccuracy(fam.accuracy)}
+                              </Table.Td>
+                            </Table.Tr>
+                          ))}
+                        </Table.Tbody>
+                      </Table>
+                    </Paper>
+                  </Stack>
+                </>
+              )}
+
+              {selected === "strategy" && (
+                <Stack gap="xs">
+                  <Group justify="space-between" wrap="wrap" gap="xs">
+                    <Title order={4}>Strategy Indicators</Title>
+                    <SegmentedControl
+                      size="xs"
+                      value={structureFilter}
+                      onChange={setStructureFilter}
+                      data={[
+                        { value: "all", label: "All" },
+                        { value: "open", label: "Open" },
+                        { value: "semi_open", label: "Semi-Open" },
+                        { value: "closed", label: "Closed" },
+                      ]}
+                    />
                   </Group>
                   <Paper withBorder>
                     <Table highlightOnHover>
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>Stat</Table.Th>
+                          <Table.Th>Indicator</Table.Th>
                           <Table.Th w={90}>Status</Table.Th>
-                          <Table.Th w={110}>Value</Table.Th>
+                          <Table.Th ta="right" w={100}>Accuracy</Table.Th>
+                          <Table.Th ta="right" w={90}>Moves</Table.Th>
                           <Table.Th w={90}>Details</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
-                        {selected === "openings" && sectionIdx === 0 && summary && (
-                          <LivePhaseRow label="Opening accuracy" split={summary.phases.opening} />
-                        )}
-                        {selected === "endgames" && sectionIdx === 1 && summary && (
-                          <LivePhaseRow
-                            label="Overall endgame accuracy"
-                            split={summary.phases.endgame}
-                          />
-                        )}
-                        {section.stats.map((stat) => (
-                          <Table.Tr key={stat}>
-                            <Table.Td c="dimmed">{stat}</Table.Td>
+                        {(insightsSummary?.strategyIndicators ?? []).map((row) => (
+                          <Table.Tr key={row.key}>
+                            <Table.Td fw={500}>{row.label}</Table.Td>
                             <Table.Td>
-                              <Badge size="xs" color="gray" variant="light">
-                                Planned
+                              <Badge
+                                size="xs"
+                                color={row.moveCount > 0 ? "teal" : "gray"}
+                                variant="light"
+                              >
+                                {row.moveCount > 0 ? "Proxy" : "—"}
                               </Badge>
                             </Table.Td>
-                            <Table.Td c="dimmed">—</Table.Td>
+                            <Table.Td ta="right" fw={600} c={row.accuracy != null ? "cyan.3" : "dimmed"}>
+                              {fmtAccuracy(row.accuracy)}
+                            </Table.Td>
+                            <Table.Td ta="right" c="dimmed">
+                              {row.moveCount.toLocaleString()}
+                            </Table.Td>
                             <Table.Td>
                               <Accordion variant="default">
-                                <Accordion.Item value={stat}>
-                                  <Accordion.Control aria-label={`Details for ${stat}`} />
+                                <Accordion.Item value={row.key}>
+                                  <Accordion.Control aria-label={`Details for ${row.label}`} />
                                   <Accordion.Panel>
-                                    <Text size="xs" c="dimmed">
-                                      Not calculated yet. {section.note}
-                                    </Text>
+                                    <Stack gap={4}>
+                                      <Text size="xs">{row.description}</Text>
+                                      <Text size="xs" c="dimmed">
+                                        Average loss: {fmtCpl(row.avgCpl)}. Labeled as a proxy
+                                        indicator, not a human-style strategic judgment.
+                                      </Text>
+                                    </Stack>
                                   </Accordion.Panel>
                                 </Accordion.Item>
                               </Accordion>
@@ -1738,8 +2341,143 @@ export default function AdvancedStatsPage() {
                       </Table.Tbody>
                     </Table>
                   </Paper>
+                  <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
+                    Pawn structure filter uses remaining center (`d`/`e`) pawns near move 10:
+                    Open (&lt;=2), Semi-Open (3), Closed (4).
+                    {insightsSummary &&
+                      ` Counts: Open ${insightsSummary.structureCounts.open ?? 0}, Semi-Open ${insightsSummary.structureCounts.semi_open ?? 0}, Closed ${insightsSummary.structureCounts.closed ?? 0}.`}
+                  </Alert>
                 </Stack>
-              ))}
+              )}
+
+              {selected === "brilliant" && (
+                <Stack gap="md">
+                  <Alert icon={<IconInfoCircle size={16} />} color="teal" variant="light">
+                    Heuristic brilliant candidates (
+                    <strong>Insights v{insightsSummary?.insightsRulesVersion ?? 3}</strong>): played
+                    move matched engine #1 (`best_uci`) and is either a verified legal-capture
+                    sacrifice (&gt;= 2 material points via SEE, protected pieces excluded, eval &gt;=
+                    0.00, starting eval &lt;= +5.00) or an engine-best{" "}
+                    <strong>underpromotion</strong> (`=N`, `=B`, `=R`). Uniqueness vs the 2nd-best
+                    move requires <strong>MultiPV=2</strong>.
+                    {insightsSummary &&
+                      (() => {
+                        const filteredTotal =
+                          sacrificeFilter === "all"
+                            ? insightsSummary.brilliantCount
+                            : (insightsSummary.brilliantTypeCounts?.[sacrificeFilter] ?? 0);
+                        return (
+                          filteredTotal > insightsSummary.brilliantMoves.length &&
+                          ` Showing top ${insightsSummary.brilliantMoves.length.toLocaleString()} of ${filteredTotal.toLocaleString()} matching candidates.`
+                        );
+                      })()}
+                  </Alert>
+                  {insightsSummary && insightsSummary.brilliantCount > 0 && (
+                    <Group gap="xs" wrap="wrap">
+                      <Button
+                        size="xs"
+                        variant={sacrificeFilter === "all" ? "filled" : "light"}
+                        color="teal"
+                        onClick={() => setSacrificeFilter("all")}
+                      >
+                        All ({insightsSummary.brilliantCount.toLocaleString()})
+                      </Button>
+                      {BRILLIANT_CATEGORY_ORDER.filter(
+                        (cat) =>
+                          (insightsSummary.brilliantTypeCounts?.[cat] ?? 0) > 0 ||
+                          sacrificeFilter === cat,
+                      ).map((cat) => {
+                        const count = insightsSummary.brilliantTypeCounts?.[cat] ?? 0;
+                        return (
+                          <Button
+                            key={cat}
+                            size="xs"
+                            variant={sacrificeFilter === cat ? "filled" : "light"}
+                            color={sacrificeBadgeColor(cat)}
+                            onClick={() => setSacrificeFilter(cat)}
+                          >
+                            {cat} ({count.toLocaleString()})
+                          </Button>
+                        );
+                      })}
+                    </Group>
+                  )}
+                  {insightsSummary && insightsSummary.brilliantMoves.length > 0 ? (
+                    <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="sm">
+                      {insightsSummary.brilliantMoves.map((item) => (
+                        <Card
+                          key={`${item.gameId}-${item.ply}`}
+                          withBorder
+                          p="xs"
+                          style={{ overflow: "visible" }}
+                        >
+                          <Stack gap={6}>
+                            <Group justify="space-between" gap={4}>
+                              <Badge size="xs" color="teal" variant="light">
+                                !! {item.moveUci}
+                              </Badge>
+                              <Text size="xs" c="dimmed">
+                                Game #{item.gameId} · {item.mover}
+                              </Text>
+                            </Group>
+                            <BrilliantPreviewBoard
+                              fen={item.fen}
+                              moveUci={item.moveUci}
+                              mover={item.mover}
+                              is3d={is3d}
+                            />
+                            <Group justify="space-between" gap={4} wrap="nowrap">
+                              <Badge
+                                size="xs"
+                                color={sacrificeBadgeColor(item.sacrificeType)}
+                                variant="light"
+                              >
+                                {item.sacrificeType}
+                              </Badge>
+                              <Text size="xs" c="dimmed" style={{ whiteSpace: "nowrap" }}>
+                                {item.sacrificeType === "Underpromotion"
+                                  ? `Promo =${item.moveUci.slice(-1).toUpperCase()} · ${item.result}`
+                                  : `Sac ≥${item.sacrificeValue} · ${item.result}`}
+                              </Text>
+                            </Group>
+                            <Group justify="space-between" gap={4} wrap="nowrap">
+                              <Text size="xs" c="dimmed">
+                                Eval {(item.evalBeforeCp / 100).toFixed(2)} →{" "}
+                                {(item.evalAfterCp / 100).toFixed(2)}
+                              </Text>
+                              {item.gameDate && (
+                                <Text size="xs" c="dimmed">
+                                  {item.gameDate}
+                                </Text>
+                              )}
+                            </Group>
+                            <Button
+                              size="xs"
+                              variant="light"
+                              fullWidth
+                              loading={openingGameKey === `${item.gameId}-${item.ply}`}
+                              leftSection={<IconZoomCheck size={14} stroke={1.5} />}
+                              onClick={() => void openBrilliantGame(item)}
+                            >
+                              View game
+                            </Button>
+                          </Stack>
+                        </Card>
+                      ))}
+                    </SimpleGrid>
+                  ) : (
+                    <Paper withBorder p="lg">
+                      <Text size="sm" c="dimmed" ta="center">
+                        {insightsSummary && insightsSummary.analyzedGames > 0
+                          ? sacrificeFilter === "all"
+                            ? `No brilliant candidates found in ${activeTimeframeLabel.toLowerCase()}.`
+                            : `No ${sacrificeFilter.toLowerCase()} candidates found in ${activeTimeframeLabel.toLowerCase()}.`
+                          : "Click Calculate insights above to scan for heuristic brilliant-move candidates."}
+                      </Text>
+                    </Paper>
+                  )}
+                </Stack>
+              )}
             </Stack>
           )}
         </Stack>
