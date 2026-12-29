@@ -176,14 +176,31 @@ type TacticalMotif =
   | "checkmate"
   | "fork"
   | "pin"
+  | "skewer"
   | "discovery"
+  | "double_check"
   | "free_piece"
   | "removes_defender"
   | "trapped_piece"
-  | "other_tactic";
+  | "weak_back_rank"
+  | "x_ray"
+  | "interference"
+  | "other_tactic"
+  | "pawn_fork"
+  | "absolute_pin"
+  | "relative_pin"
+  | "cross_pin"
+  | "battery"
+  | "two_rooks_on_7th"
+  | "f2_f7_weakness"
+  | "greek_gift"
+  | "advanced_pawn"
+  | "underpromotion"
+  | "clearance";
 
 type MotifStatsRow = {
   motif: TacticalMotif;
+  isMajor: boolean;
   found: number;
   missed: number;
   allowed: number;
@@ -218,6 +235,10 @@ const MOTIF_META: Record<TacticalMotif, { label: string; description: string }> 
     label: "Checkmates",
     description: "Immediate checkmate delivered (or missed/allowed) compared with the engine best move.",
   },
+  double_check: {
+    label: "Double checks",
+    description: "Two or more friendly pieces deliver check simultaneously (usually a discovered check).",
+  },
   discovery: {
     label: "Discoveries",
     description: "Vacating a square uncovers a friendly slider attack onto a king, higher-value, or undefended piece.",
@@ -229,6 +250,10 @@ const MOTIF_META: Record<TacticalMotif, { label: string; description: string }> 
   free_piece: {
     label: "Free pieces",
     description: "Captures an undefended non-pawn piece (or wins material >= +2 even after recapture).",
+  },
+  interference: {
+    label: "Interference",
+    description: "Non-capturing move steps onto a line between enemy pieces, severing defense or coordination.",
   },
   other_tactic: {
     label: "Other tactics",
@@ -242,21 +267,97 @@ const MOTIF_META: Record<TacticalMotif, { label: string; description: string }> 
     label: "Removes defender",
     description: "Captures the defender of another attacked enemy piece, leaving that piece newly hanging.",
   },
+  skewer: {
+    label: "Skewers",
+    description: "Safe slider attacks a high-value enemy piece (K/Q/R) with another valuable/undefended piece behind it.",
+  },
   trapped_piece: {
     label: "Trapped pieces",
     description: "Attacks a non-pawn enemy piece that has no safe legal escape square remaining.",
   },
+  weak_back_rank: {
+    label: "Weak back rank",
+    description: "Safe rook or queen checks an enemy king boxed in on its back rank with no escape off the rank.",
+  },
+  x_ray: {
+    label: "X-rays",
+    description: "Safe slider looks through an intervening piece onto a valuable enemy piece (K/Q/undefended R).",
+  },
+  // Specialized sub-motifs (hidden by default; excluded from headline KPI totals)
+  absolute_pin: {
+    label: "Absolute pins",
+    description: "Pin directly against the enemy king (sub-category of Pins).",
+  },
+  advanced_pawn: {
+    label: "Advanced pawns",
+    description: "Safe pawn push reaching the 6th/7th rank (or 3rd/2nd rank for Black).",
+  },
+  battery: {
+    label: "Batteries",
+    description: "Safe slider aligns with another friendly slider (Q+B, Q+R, R+R) toward an enemy piece.",
+  },
+  clearance: {
+    label: "Clearance",
+    description: "Non-capturing move vacates a square so a friendly piece can step in with check.",
+  },
+  cross_pin: {
+    label: "Cross-pins",
+    description: "An enemy piece becomes pinned along two distinct rays simultaneously.",
+  },
+  f2_f7_weakness: {
+    label: "f2 / f7 weakness",
+    description: "Early tactical pressure or capture on the enemy f7/f2 square defended only by the king.",
+  },
+  greek_gift: {
+    label: "Greek gift",
+    description: "Bishop sacrifice Bxh7+/Bxh2+ against a castled enemy king with a queen still on the board.",
+  },
+  pawn_fork: {
+    label: "Pawn forks",
+    description: "Safe pawn attacking two or more non-pawn enemy pieces (sub-category of Forks).",
+  },
+  relative_pin: {
+    label: "Relative pins",
+    description: "Pin against a higher-value non-king enemy piece (sub-category of Pins).",
+  },
+  two_rooks_on_7th: {
+    label: "Two rooks on 7th",
+    description: "Second friendly rook safely joins another rook on the opponent's 7th (or 2nd) rank.",
+  },
+  underpromotion: {
+    label: "Underpromotions",
+    description: "Pawn promotion to a knight, bishop, or rook (=N, =B, =R).",
+  },
 };
 
-const TACTIC_DISPLAY_ORDER: TacticalMotif[] = [
+const TACTIC_MAJOR_ORDER: TacticalMotif[] = [
   "checkmate",
-  "discovery",
+  "double_check",
   "fork",
-  "free_piece",
-  "other_tactic",
   "pin",
+  "skewer",
+  "discovery",
+  "free_piece",
   "removes_defender",
   "trapped_piece",
+  "weak_back_rank",
+  "x_ray",
+  "interference",
+  "other_tactic",
+];
+
+const TACTIC_SPECIALIZED_ORDER: TacticalMotif[] = [
+  "absolute_pin",
+  "relative_pin",
+  "cross_pin",
+  "pawn_fork",
+  "battery",
+  "two_rooks_on_7th",
+  "f2_f7_weakness",
+  "greek_gift",
+  "advanced_pawn",
+  "underpromotion",
+  "clearance",
 ];
 
 type OpeningPerformanceRow = {
@@ -684,6 +785,7 @@ export default function AdvancedStatsPage() {
   const [selected, setSelected] = useState<CategoryId>("overview");
   const [chartMode, setChartMode] = useState<"combined" | "sides">("combined");
   const [tacticsMode, setTacticsMode] = useState<"found" | "allowed">("found");
+  const [showSpecializedMotifs, setShowSpecializedMotifs] = useState(false);
   const [tacticsSummary, setTacticsSummary] = useState<TacticsSummary | null>(null);
   const [tacticsLoading, setTacticsLoading] = useState(false);
   const [tacticsComputing, setTacticsComputing] = useState(false);
@@ -1688,7 +1790,7 @@ export default function AdvancedStatsPage() {
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
                 All 5 stages implemented: database W/D/L, overall &amp; phase accuracy, daily
-                timeframe charts, tactical motif detectors (`Tactics v1`), opening-book stats,
+                timeframe charts, tactical motif detectors (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 2}`), opening-book stats,
                 endgame material families, transparent strategy indicators, and heuristic brilliant
                 candidates (`Insights v{insightsSummary?.insightsRulesVersion ?? 3}`).
               </Alert>
@@ -1718,7 +1820,7 @@ export default function AdvancedStatsPage() {
                             : "Up to date"}
                       </Badge>
                       <Badge variant="outline" size="xs">
-                        Tactics v{tacticsSummary?.tacticsRulesVersion ?? 1}
+                        Tactics v{tacticsSummary?.tacticsRulesVersion ?? 2}
                       </Badge>
                       <Badge variant="outline" size="xs">
                         Heuristic estimate
@@ -1797,15 +1899,26 @@ export default function AdvancedStatsPage() {
 
               <Group justify="space-between" wrap="wrap" gap="xs">
                 <Title order={4}>Tactics Stats</Title>
-                <SegmentedControl
-                  size="xs"
-                  value={tacticsMode}
-                  onChange={(value) => setTacticsMode(value as "found" | "allowed")}
-                  data={[
-                    { value: "found", label: "Found" },
-                    { value: "allowed", label: "Allowed" },
-                  ]}
-                />
+                <Group gap="xs">
+                  <Button
+                    size="xs"
+                    variant={showSpecializedMotifs ? "filled" : "light"}
+                    onClick={() => setShowSpecializedMotifs((v) => !v)}
+                  >
+                    {showSpecializedMotifs
+                      ? "Hide specialized motifs"
+                      : `Show specialized motifs (${TACTIC_SPECIALIZED_ORDER.length})`}
+                  </Button>
+                  <SegmentedControl
+                    size="xs"
+                    value={tacticsMode}
+                    onChange={(value) => setTacticsMode(value as "found" | "allowed")}
+                    data={[
+                      { value: "found", label: "Found" },
+                      { value: "allowed", label: "Allowed" },
+                    ]}
+                  />
+                </Group>
               </Group>
 
               <Paper withBorder>
@@ -1821,7 +1934,10 @@ export default function AdvancedStatsPage() {
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
-                    {TACTIC_DISPLAY_ORDER.map((motifKey) => {
+                    {(showSpecializedMotifs
+                      ? [...TACTIC_MAJOR_ORDER, ...TACTIC_SPECIALIZED_ORDER]
+                      : TACTIC_MAJOR_ORDER
+                    ).map((motifKey) => {
                       const meta = MOTIF_META[motifKey];
                       const row = tacticsSummary?.motifs.find((m) => m.motif === motifKey);
                       const hasData =

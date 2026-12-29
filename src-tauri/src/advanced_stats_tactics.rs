@@ -18,7 +18,11 @@ use std::collections::BTreeMap;
 
 /// Bumped whenever tactical motif definitions or thresholds change.
 /// Changing this only refreshes derived `tactics_events`; `reviewed_plies` stay valid.
-pub const TACTICS_RULES_VERSION: i64 = 1;
+/// v2: adds major motifs (skewer, double_check, weak_back_rank, x_ray, interference)
+/// plus specialized sub-motifs for move explanations & learning plans (pawn_fork,
+/// absolute_pin, relative_pin, cross_pin, battery, two_rooks_on_7th, f2_f7_weakness,
+/// greek_gift, advanced_pawn, underpromotion, clearance).
+pub const TACTICS_RULES_VERSION: i64 = 2;
 
 /// Maximum centipawn loss allowed for a played move to still count as "found".
 const FOUND_MAX_CP_LOSS: f64 = 60.0;
@@ -38,38 +42,108 @@ const OTHER_TACTIC_MIN_WIN_LOSS: f64 = 18.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum TacticalMotif {
+    // Major motifs (shown by default in Tactics tab & summed in KPI totals)
     Checkmate,
     Fork,
     Pin,
+    Skewer,
     Discovery,
+    DoubleCheck,
     FreePiece,
     RemovesDefender,
     TrappedPiece,
+    WeakBackRank,
+    XRay,
+    Interference,
     OtherTactic,
+    // Specialized motifs (cached for move explanations, learning plans & optional toggle;
+    // excluded from headline KPI totals to avoid double-counting parent motifs)
+    PawnFork,
+    AbsolutePin,
+    RelativePin,
+    CrossPin,
+    Battery,
+    TwoRooksOn7th,
+    F2F7Weakness,
+    GreekGift,
+    AdvancedPawn,
+    Underpromotion,
+    Clearance,
 }
 
 impl TacticalMotif {
-    pub const ALL: [TacticalMotif; 8] = [
+    pub const ALL: [TacticalMotif; 24] = [
         Self::Checkmate,
         Self::Fork,
         Self::Pin,
+        Self::Skewer,
         Self::Discovery,
+        Self::DoubleCheck,
         Self::FreePiece,
         Self::RemovesDefender,
         Self::TrappedPiece,
+        Self::WeakBackRank,
+        Self::XRay,
+        Self::Interference,
         Self::OtherTactic,
+        Self::PawnFork,
+        Self::AbsolutePin,
+        Self::RelativePin,
+        Self::CrossPin,
+        Self::Battery,
+        Self::TwoRooksOn7th,
+        Self::F2F7Weakness,
+        Self::GreekGift,
+        Self::AdvancedPawn,
+        Self::Underpromotion,
+        Self::Clearance,
     ];
+
+    pub fn is_major(self) -> bool {
+        matches!(
+            self,
+            Self::Checkmate
+                | Self::Fork
+                | Self::Pin
+                | Self::Skewer
+                | Self::Discovery
+                | Self::DoubleCheck
+                | Self::FreePiece
+                | Self::RemovesDefender
+                | Self::TrappedPiece
+                | Self::WeakBackRank
+                | Self::XRay
+                | Self::Interference
+                | Self::OtherTactic
+        )
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Checkmate => "checkmate",
             Self::Fork => "fork",
             Self::Pin => "pin",
+            Self::Skewer => "skewer",
             Self::Discovery => "discovery",
+            Self::DoubleCheck => "double_check",
             Self::FreePiece => "free_piece",
             Self::RemovesDefender => "removes_defender",
             Self::TrappedPiece => "trapped_piece",
+            Self::WeakBackRank => "weak_back_rank",
+            Self::XRay => "x_ray",
+            Self::Interference => "interference",
             Self::OtherTactic => "other_tactic",
+            Self::PawnFork => "pawn_fork",
+            Self::AbsolutePin => "absolute_pin",
+            Self::RelativePin => "relative_pin",
+            Self::CrossPin => "cross_pin",
+            Self::Battery => "battery",
+            Self::TwoRooksOn7th => "two_rooks_on_7th",
+            Self::F2F7Weakness => "f2_f7_weakness",
+            Self::GreekGift => "greek_gift",
+            Self::AdvancedPawn => "advanced_pawn",
+            Self::Underpromotion => "underpromotion",
+            Self::Clearance => "clearance",
         }
     }
 
@@ -78,11 +152,27 @@ impl TacticalMotif {
             "checkmate" => Some(Self::Checkmate),
             "fork" => Some(Self::Fork),
             "pin" => Some(Self::Pin),
+            "skewer" => Some(Self::Skewer),
             "discovery" => Some(Self::Discovery),
+            "double_check" => Some(Self::DoubleCheck),
             "free_piece" => Some(Self::FreePiece),
             "removes_defender" => Some(Self::RemovesDefender),
             "trapped_piece" => Some(Self::TrappedPiece),
+            "weak_back_rank" => Some(Self::WeakBackRank),
+            "x_ray" => Some(Self::XRay),
+            "interference" => Some(Self::Interference),
             "other_tactic" => Some(Self::OtherTactic),
+            "pawn_fork" => Some(Self::PawnFork),
+            "absolute_pin" => Some(Self::AbsolutePin),
+            "relative_pin" => Some(Self::RelativePin),
+            "cross_pin" => Some(Self::CrossPin),
+            "battery" => Some(Self::Battery),
+            "two_rooks_on_7th" => Some(Self::TwoRooksOn7th),
+            "f2_f7_weakness" => Some(Self::F2F7Weakness),
+            "greek_gift" => Some(Self::GreekGift),
+            "advanced_pawn" => Some(Self::AdvancedPawn),
+            "underpromotion" => Some(Self::Underpromotion),
+            "clearance" => Some(Self::Clearance),
             _ => None,
         }
     }
@@ -141,6 +231,7 @@ impl From<&TacticsPlyInput> for PlyEvalRecord {
 #[serde(rename_all = "camelCase")]
 pub struct MotifStatsRow {
     pub motif: TacticalMotif,
+    pub is_major: bool,
     pub found: u32,
     pub missed: u32,
     pub allowed: u32,
@@ -422,27 +513,6 @@ fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
     pins
 }
 
-/// Detector 3: Pin — move creates a new pin (absolute or valuable relative pin) by the moved slider.
-pub fn detects_pin(before: &Chess, after: &Chess, mv: Move) -> bool {
-    let mover = before.turn();
-    let to = mv.to();
-    let Some(moved_piece) = after.board().piece_at(to) else {
-        return false;
-    };
-    if moved_piece.color != mover || !is_slider(moved_piece.role) {
-        return false;
-    }
-    let before_pins = find_pins(before, mover);
-    let after_pins = find_pins(after, mover);
-    let new_pin = after_pins.into_iter().any(|(pinner, pinned, back)| {
-        pinner == to && !before_pins.iter().any(|&(_, bp, bb)| bp == pinned && bb == back)
-    });
-    if !new_pin {
-        return false;
-    }
-    is_piece_safe(after, to, mover)
-}
-
 /// Detector 4: Discovered attack — vacating `mv.from()` opens a friendly slider's line
 /// onto an enemy King, Queen, Rook, or undefended minor piece.
 pub fn detects_discovery(before: &Chess, after: &Chess, mv: Move) -> bool {
@@ -623,19 +693,517 @@ pub fn detects_trapped_piece(before: &Chess, after: &Chess, _mv: Move) -> bool {
     false
 }
 
-/// Run all 7 geometric motif detectors on a single legal move.
+fn slider_dirs(role: Role) -> &'static [(i32, i32)] {
+    match role {
+        Role::Bishop => &[(1, 1), (1, -1), (-1, 1), (-1, -1)],
+        Role::Rook => &[(1, 0), (-1, 0), (0, 1), (0, -1)],
+        Role::Queen => &[
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+        ],
+        _ => &[],
+    }
+}
+
+/// Detector: Double check — two or more friendly pieces check the enemy king simultaneously.
+pub fn detects_double_check(_before: &Chess, after: &Chess) -> bool {
+    after.checkers().count() >= 2
+}
+
+/// Detector: Skewer — safe slider attacks a high-value enemy piece (K/Q/R) with a
+/// lower-value or undefended enemy piece directly behind it on the same ray.
+pub fn detects_skewer(before: &Chess, after: &Chess, mv: Move) -> bool {
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    let Some(slider) = after.board().piece_at(to) else {
+        return false;
+    };
+    if slider.color != mover || !is_slider(slider.role) || !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let board_after = after.board();
+    for &(df, dr) in slider_dirs(slider.role) {
+        let Some(front_sq) = first_piece_on_ray(after, to, df, dr) else {
+            continue;
+        };
+        let Some(front) = board_after.piece_at(front_sq) else {
+            continue;
+        };
+        if front.color != enemy || !matches!(front.role, Role::King | Role::Queen | Role::Rook) {
+            continue;
+        }
+        let Some(back_sq) = first_piece_on_ray(after, front_sq, df, dr) else {
+            continue;
+        };
+        let Some(back) = board_after.piece_at(back_sq) else {
+            continue;
+        };
+        if back.color != enemy || back.role == Role::Pawn {
+            continue;
+        }
+        let is_skewer = if front.role == Role::King {
+            attackers_of(after, back_sq, enemy).is_empty()
+                || role_value(back.role) > role_value(slider.role)
+                || matches!(back.role, Role::Queen | Role::Rook | Role::Bishop | Role::Knight)
+        } else {
+            role_value(back.role) < role_value(front.role)
+                && attackers_of(after, back_sq, enemy).is_empty()
+        };
+        if is_skewer {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detector: Weak back-rank check — safe rook or queen checks an enemy king trapped
+/// on its back rank with no escape square on the adjacent rank.
+pub fn detects_weak_back_rank(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if !after.is_check() {
+        return false;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    let Some(piece) = after.board().piece_at(to) else {
+        return false;
+    };
+    if piece.color != mover || !matches!(piece.role, Role::Rook | Role::Queen) {
+        return false;
+    }
+    let back_rank = match enemy {
+        Color::Black => Rank::Eighth,
+        Color::White => Rank::First,
+    };
+    if to.rank() != back_rank || !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let Some(king_sq) = after.board().king_of(enemy) else {
+        return false;
+    };
+    if king_sq.rank() != back_rank {
+        return false;
+    }
+    let forward_dr = match enemy {
+        Color::Black => -1,
+        Color::White => 1,
+    };
+    let board = after.board();
+    for df in -1..=1 {
+        if let Some(escape) = step_square(king_sq, df, forward_dr) {
+            let blocked_by_own = board
+                .piece_at(escape)
+                .is_some_and(|p| p.color == enemy);
+            let controlled = !attackers_of(after, escape, mover).is_empty();
+            if !blocked_by_own && !controlled {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Detector: X-ray — safe slider looks through an intervening piece onto a valuable
+/// enemy target (King, Queen, or undefended Rook) behind it on the same ray.
+pub fn detects_x_ray(before: &Chess, after: &Chess, mv: Move) -> bool {
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    let Some(slider) = after.board().piece_at(to) else {
+        return false;
+    };
+    if slider.color != mover || !is_slider(slider.role) || !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let board = after.board();
+    for &(df, dr) in slider_dirs(slider.role) {
+        let Some(front_sq) = first_piece_on_ray(after, to, df, dr) else {
+            continue;
+        };
+        let Some(front) = board.piece_at(front_sq) else {
+            continue;
+        };
+        if front.role == Role::King {
+            continue;
+        }
+        let Some(back_sq) = first_piece_on_ray(after, front_sq, df, dr) else {
+            continue;
+        };
+        let Some(back) = board.piece_at(back_sq) else {
+            continue;
+        };
+        if back.color != enemy {
+            continue;
+        }
+        let valuable_target = back.role == Role::King
+            || back.role == Role::Queen
+            || (back.role == Role::Rook && attackers_of(after, back_sq, enemy).is_empty());
+        // Exclude pure enemy-to-enemy pin cases (handled by Pin) by requiring either
+        // a friendly intervening piece or an enemy piece of equal/higher value.
+        let is_x_ray = valuable_target
+            && (front.color == mover || role_value(front.role) >= role_value(back.role));
+        if is_x_ray {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detector: Interference — safe non-capturing move lands between an enemy slider and
+/// another enemy piece it defends/coordinates with (specifically cutting defense of an
+/// attacked non-pawn piece or severing two heavy pieces R/Q).
+pub fn detects_interference(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if mv.is_capture() {
+        return false;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    if !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let board = before.board();
+    let dirs = [
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (1, -1),
+    ];
+    for &(df, dr) in &dirs {
+        let Some(sq_a) = first_piece_on_ray(before, to, df, dr) else {
+            continue;
+        };
+        let Some(sq_b) = first_piece_on_ray(before, to, -df, -dr) else {
+            continue;
+        };
+        let (Some(pa), Some(pb)) = (board.piece_at(sq_a), board.piece_at(sq_b)) else {
+            continue;
+        };
+        if pa.color != enemy || pb.color != enemy {
+            continue;
+        }
+        let a_slides = slider_can_move_dir(pa.role, df, dr);
+        let b_slides = slider_can_move_dir(pb.role, df, dr);
+        if !a_slides && !b_slides {
+            continue;
+        }
+        let a_attacked = pa.role != Role::Pawn && !attackers_of(after, sq_a, mover).is_empty() && b_slides;
+        let b_attacked = pb.role != Role::Pawn && !attackers_of(after, sq_b, mover).is_empty() && a_slides;
+        let both_heavy = matches!(pa.role, Role::Rook | Role::Queen)
+            && matches!(pb.role, Role::Rook | Role::Queen);
+        if a_attacked || b_attacked || both_heavy {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detector (specialized): Pawn fork — safe pawn newly attacks >= 2 non-pawn enemy pieces.
+pub fn detects_pawn_fork(before: &Chess, after: &Chess, mv: Move) -> bool {
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    let Some(piece) = after.board().piece_at(to) else {
+        return false;
+    };
+    if piece.color != mover || piece.role != Role::Pawn || !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let count_non_pawn = |pos: &Chess, sq: Square| -> usize {
+        pos.board()
+            .attacks_from(sq)
+            .into_iter()
+            .filter_map(|t| pos.board().piece_at(t))
+            .filter(|p| p.color == enemy && p.role != Role::Pawn)
+            .count()
+    };
+    let after_count = count_non_pawn(after, to);
+    if after_count < 2 {
+        return false;
+    }
+    let before_count = mv
+        .from()
+        .map(|from| count_non_pawn(before, from))
+        .unwrap_or(0);
+    before_count < 2
+}
+
+/// Detector (specialized): Battery — safe slider aligns with another friendly slider
+/// along an open ray toward an enemy piece or the enemy king ring.
+pub fn detects_battery(before: &Chess, after: &Chess, mv: Move) -> bool {
+    let mover = before.turn();
+    let enemy = mover.other();
+    let to = mv.to();
+    let Some(piece) = after.board().piece_at(to) else {
+        return false;
+    };
+    if piece.color != mover || !is_slider(piece.role) || !is_piece_safe(after, to, mover) {
+        return false;
+    }
+    let board = after.board();
+    for &(df, dr) in slider_dirs(piece.role) {
+        let Some(ally_sq) = first_piece_on_ray(after, to, -df, -dr) else {
+            continue;
+        };
+        let Some(ally) = board.piece_at(ally_sq) else {
+            continue;
+        };
+        if ally.color != mover || !slider_can_move_dir(ally.role, df, dr) {
+            continue;
+        }
+        // Exclude already aligned on the same ray before the move.
+        let was_aligned = mv.from().is_some_and(|from| {
+            ray_direction(ally_sq, from) == Some((df, dr))
+                && first_piece_on_ray(before, ally_sq, df, dr) == Some(from)
+        });
+        if was_aligned {
+            continue;
+        }
+        if let Some(target_sq) = first_piece_on_ray(after, to, df, dr) {
+            if let Some(target) = board.piece_at(target_sq) {
+                if target.color == enemy && target.role != Role::Pawn {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detector (specialized): Two rooks on the 7th rank (2nd rank for Black).
+pub fn detects_two_rooks_on_7th(before: &Chess, after: &Chess, mv: Move) -> bool {
+    let mover = before.turn();
+    let to = mv.to();
+    let target_rank = match mover {
+        Color::White => Rank::Seventh,
+        Color::Black => Rank::Second,
+    };
+    let Some(piece) = after.board().piece_at(to) else {
+        return false;
+    };
+    if piece.color != mover
+        || piece.role != Role::Rook
+        || to.rank() != target_rank
+        || !is_piece_safe(after, to, mover)
+    {
+        return false;
+    }
+    let from_same_rank = mv.from().is_some_and(|f| f.rank() == target_rank);
+    if from_same_rank {
+        return false;
+    }
+    let rooks_on_rank = (after.board().rooks() & after.board().by_color(mover))
+        .into_iter()
+        .filter(|sq| sq.rank() == target_rank)
+        .count();
+    rooks_on_rank >= 2
+}
+
+/// Detector (specialized): Early hit/attack on the vulnerable f7 (White) or f2 (Black) square.
+pub fn detects_f2_f7_weakness(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if before.fullmoves().get() > 15 {
+        return false;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
+    let weak_sq = match mover {
+        Color::White => Square::F7,
+        Color::Black => Square::F2,
+    };
+    let hits_weak = mv.to() == weak_sq
+        || after.board().attacks_from(mv.to()).contains(weak_sq);
+    if !hits_weak {
+        return false;
+    }
+    let defs = attackers_of(before, weak_sq, enemy);
+    let only_king_or_none = defs.is_empty()
+        || (defs.count() == 1
+            && defs
+                .into_iter()
+                .next()
+                .and_then(|sq| before.board().piece_at(sq))
+                .is_some_and(|p| p.role == Role::King));
+    only_king_or_none
+        && (mv.to() == weak_sq || attackers_of(after, weak_sq, mover).count() >= 2)
+}
+
+/// Detector (specialized): Greek Gift bishop sacrifice (Bxh7+ / Bxh2+).
+pub fn detects_greek_gift(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if !mv.is_capture() || !after.is_check() {
+        return false;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
+    let (sac_sq, castled_kings) = match mover {
+        Color::White => (Square::H7, [Square::G8, Square::H8]),
+        Color::Black => (Square::H2, [Square::G1, Square::H1]),
+    };
+    if mv.to() != sac_sq {
+        return false;
+    }
+    let Some(moved) = after.board().piece_at(sac_sq) else {
+        return false;
+    };
+    if moved.role != Role::Bishop || mv.capture() != Some(Role::Pawn) {
+        return false;
+    }
+    let Some(king_sq) = before.board().king_of(enemy) else {
+        return false;
+    };
+    if !castled_kings.contains(&king_sq) {
+        return false;
+    }
+    // Classic Greek gift requires a queen still available to join the attack.
+    !(after.board().queens() & after.board().by_color(mover)).is_empty()
+}
+
+/// Detector (specialized): Safe advanced pawn push onto the 6th/7th (or 3rd/2nd) rank.
+pub fn detects_advanced_pawn(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if mv.is_promotion() {
+        return false;
+    }
+    let mover = before.turn();
+    let to = mv.to();
+    let Some(piece) = after.board().piece_at(to) else {
+        return false;
+    };
+    if piece.color != mover || piece.role != Role::Pawn {
+        return false;
+    }
+    let is_deep = match mover {
+        Color::White => matches!(to.rank(), Rank::Sixth | Rank::Seventh),
+        Color::Black => matches!(to.rank(), Rank::Third | Rank::Second),
+    };
+    is_deep && is_piece_safe(after, to, mover)
+}
+
+/// Detector (specialized): Underpromotion (=N, =B, =R).
+pub fn detects_underpromotion(_before: &Chess, mv: Move) -> bool {
+    matches!(mv.promotion(), Some(Role::Knight | Role::Bishop | Role::Rook))
+}
+
+/// Detector (specialized): Clearance — non-capturing move vacates a square that a friendly
+/// piece now attacks, and placing that ally on the vacated square would deliver check.
+pub fn detects_clearance(before: &Chess, after: &Chess, mv: Move) -> bool {
+    if mv.is_capture() {
+        return false;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
+    let Some(from) = mv.from() else {
+        return false;
+    };
+    let Some(enemy_king) = after.board().king_of(enemy) else {
+        return false;
+    };
+    let board = after.board();
+    for ally_sq in attackers_of(after, from, mover) {
+        if ally_sq == mv.to() {
+            continue;
+        }
+        let Some(ally) = board.piece_at(ally_sq) else {
+            continue;
+        };
+        if ally.role == Role::King || ally.role == Role::Pawn {
+            continue;
+        }
+        // Approximate: would `ally` standing on `from` attack `enemy_king` along an unobstructed line?
+        let checks_from_vacated = match ally.role {
+            Role::Knight => {
+                let df = (enemy_king.file() as i32 - from.file() as i32).abs();
+                let dr = (enemy_king.rank() as i32 - from.rank() as i32).abs();
+                (df == 1 && dr == 2) || (df == 2 && dr == 1)
+            }
+            role if is_slider(role) => ray_direction(from, enemy_king)
+                .is_some_and(|(df, dr)| slider_can_move_dir(role, df, dr) && first_piece_on_ray(after, from, df, dr) == Some(enemy_king)),
+            _ => false,
+        };
+        if checks_from_vacated {
+            return true;
+        }
+    }
+    false
+}
+
+/// Run all geometric motif detectors (major + specialized) on a single legal move.
 pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
     let mut after = before.clone();
     after.play_unchecked(mv);
+    let mover = before.turn();
+    let to = mv.to();
     let mut motifs = Vec::new();
     if detects_checkmate(before, &after) {
         motifs.push(TacticalMotif::Checkmate);
     }
+    if detects_double_check(before, &after) {
+        motifs.push(TacticalMotif::DoubleCheck);
+    }
     if detects_fork(before, &after, mv) {
         motifs.push(TacticalMotif::Fork);
     }
-    if detects_pin(before, &after, mv) {
-        motifs.push(TacticalMotif::Pin);
+    if detects_pawn_fork(before, &after, mv) {
+        motifs.push(TacticalMotif::PawnFork);
+    }
+    // Pin + specialized sub-classifications (absolute / relative / cross pin)
+    let is_safe_slider_move = after
+        .board()
+        .piece_at(to)
+        .is_some_and(|p| p.color == mover && is_slider(p.role))
+        && is_piece_safe(&after, to, mover);
+    if is_safe_slider_move {
+        let before_pins = find_pins(before, mover);
+        let after_pins = find_pins(&after, mover);
+        let new_pins: Vec<(Square, Square, Square)> = after_pins
+            .iter()
+            .copied()
+            .filter(|(pinner, pinned, back)| {
+                *pinner == to
+                    && !before_pins
+                        .iter()
+                        .any(|&(_, bp, bb)| bp == *pinned && bb == *back)
+            })
+            .collect();
+        if !new_pins.is_empty() {
+            motifs.push(TacticalMotif::Pin);
+            let mut has_abs = false;
+            let mut has_rel = false;
+            for &(_, _, back) in &new_pins {
+                if after
+                    .board()
+                    .piece_at(back)
+                    .is_some_and(|p| p.role == Role::King)
+                {
+                    has_abs = true;
+                } else {
+                    has_rel = true;
+                }
+            }
+            if has_abs {
+                motifs.push(TacticalMotif::AbsolutePin);
+            }
+            if has_rel {
+                motifs.push(TacticalMotif::RelativePin);
+            }
+            // Cross-pin: an enemy piece newly pinned by 2+ distinct pinners.
+            let is_cross = after_pins.iter().any(|&(_, pinned, _)| {
+                let after_cnt = after_pins.iter().filter(|&&(_, p, _)| p == pinned).count();
+                let before_cnt = before_pins.iter().filter(|&&(_, p, _)| p == pinned).count();
+                after_cnt >= 2 && before_cnt < 2
+            });
+            if is_cross {
+                motifs.push(TacticalMotif::CrossPin);
+            }
+        }
+    }
+    if detects_skewer(before, &after, mv) {
+        motifs.push(TacticalMotif::Skewer);
     }
     if detects_discovery(before, &after, mv) {
         motifs.push(TacticalMotif::Discovery);
@@ -648,6 +1216,36 @@ pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
     }
     if detects_trapped_piece(before, &after, mv) {
         motifs.push(TacticalMotif::TrappedPiece);
+    }
+    if detects_weak_back_rank(before, &after, mv) {
+        motifs.push(TacticalMotif::WeakBackRank);
+    }
+    if detects_x_ray(before, &after, mv) {
+        motifs.push(TacticalMotif::XRay);
+    }
+    if detects_interference(before, &after, mv) {
+        motifs.push(TacticalMotif::Interference);
+    }
+    if detects_battery(before, &after, mv) {
+        motifs.push(TacticalMotif::Battery);
+    }
+    if detects_two_rooks_on_7th(before, &after, mv) {
+        motifs.push(TacticalMotif::TwoRooksOn7th);
+    }
+    if detects_f2_f7_weakness(before, &after, mv) {
+        motifs.push(TacticalMotif::F2F7Weakness);
+    }
+    if detects_greek_gift(before, &after, mv) {
+        motifs.push(TacticalMotif::GreekGift);
+    }
+    if detects_advanced_pawn(before, &after, mv) {
+        motifs.push(TacticalMotif::AdvancedPawn);
+    }
+    if detects_underpromotion(before, mv) {
+        motifs.push(TacticalMotif::Underpromotion);
+    }
+    if detects_clearance(before, &after, mv) {
+        motifs.push(TacticalMotif::Clearance);
     }
     motifs
 }
@@ -858,11 +1456,14 @@ pub fn aggregate_tactic_counts(
         } else {
             None
         };
-        total_found += found;
-        total_missed += missed;
-        total_allowed += allowed;
+        if motif.is_major() {
+            total_found += found;
+            total_missed += missed;
+            total_allowed += allowed;
+        }
         motifs.push(MotifStatsRow {
             motif,
+            is_major: motif.is_major(),
             found,
             missed,
             allowed,
@@ -1066,5 +1667,69 @@ mod tests {
         assert_eq!(fork.opportunities, 4);
         assert_eq!(fork.conversion_pct, Some(75.0));
         assert_eq!((fork.white_found, fork.black_missed, fork.white_allowed), (3, 1, 2));
+    }
+
+    #[test]
+    fn detects_new_major_and_specialized_motifs() {
+        // Double check: bishop moves off e5 uncovering rook e1 while bishop itself checks g8?
+        // White rook on e1, White bishop on e6, Black king on e8: Be6-f7+ isn't double check (g8? no, king e8).
+        // Use Bh6? No: White bishop on e5 -> f6+? f6 doesn't check e8! Use e5->d6? No.
+        // Knight discovers rook check AND checks: White rook e1, White knight e6 -> c7+ checks e8!
+        let dc_fen = "4k3/8/4N3/8/8/8/8/4R1K1 w - - 0 1";
+        assert!(apply_and_detect(dc_fen, "e6c7").contains(&TacticalMotif::DoubleCheck));
+
+        // Skewer: White rook moves a1 -> a8? Better: White bishop d3 -> b5? Black queen on e8, rook on h5?
+        // Simple rank skewer: White rook moves e2 -> a2? No: Black king e8, rook e5? White rook f1 -> e1 checks king e8, exposing undefended Black queen on e5?
+        // Wait: king is on e8, queen on e5 — e1 hits queen FIRST! Put king on e5 and queen on e8!
+        let skewer_fen = "4q3/8/8/4k3/8/8/8/3R2K1 w - - 0 1";
+        assert!(apply_and_detect(skewer_fen, "d1e1").contains(&TacticalMotif::Skewer));
+
+        // Weak back rank: White rook d1 -> d8+ against Black king g8 trapped behind f7/g7/h7 pawns.
+        let br_fen = "6k1/5ppp/8/8/8/8/8/3R2K1 w - - 0 1";
+        assert!(apply_and_detect(br_fen, "d1d8").contains(&TacticalMotif::WeakBackRank));
+
+        // Pawn fork: White pawn pushes e4 -> e5 (defended by d4) forking Black knight on d6 and bishop on f6.
+        let pf_fen = "4k3/8/3n1b2/8/3PP3/8/8/4K3 w - - 0 1";
+        assert!(apply_and_detect(pf_fen, "e4e5").contains(&TacticalMotif::PawnFork));
+
+        // Two rooks on 7th: White rook on a7 already; second rook moves d1 -> d7.
+        let r7_fen = "4k3/R7/8/8/8/8/8/3R2K1 w - - 0 1";
+        assert!(apply_and_detect(r7_fen, "d1d7").contains(&TacticalMotif::TwoRooksOn7th));
+
+        // Greek gift: White bishop d3 -> h7+ against Black castled king g8 with White queen present.
+        let gg_fen = "6k1/5ppp/8/8/8/3B4/8/3Q2K1 w - - 0 1";
+        assert!(apply_and_detect(gg_fen, "d3h7").contains(&TacticalMotif::GreekGift));
+
+        // Interference: Black rooks aligned on c-file? Put White bishop between Black rook d8 defending Black queen d5 attacked by White rook h5.
+        let int_fen = "3r2k1/8/8/3q3R/8/8/8/1B4K1 w - - 0 1";
+        let int_fen2 = "3r2k1/8/8/3q3R/8/8/4B3/6K1 w - - 0 1"; // wait Be2->d3 doesn't block d8-d5; use Bg4->d7!
+        let _ = int_fen2;
+        // Put White bishop on b5 -> d7 between Rd8 and Qd5 (wait: d7 is safe if defended by pawn e6!).
+        let int_safe = "3r2k1/8/4P3/1B1q3R/8/8/8/6K1 w - - 0 1";
+        let _ = int_fen;
+        assert!(apply_and_detect(int_safe, "b5d7").contains(&TacticalMotif::Interference));
+
+        // Underpromotion
+        let up_fen = "7k/4P1pp/8/8/8/8/8/6K1 w - - 0 40";
+        assert!(apply_and_detect(up_fen, "e7e8n").contains(&TacticalMotif::Underpromotion));
+    }
+
+    #[test]
+    fn aggregate_excludes_specialized_motifs_from_headline_totals() {
+        let rows = vec![
+            ("white".to_string(), "pin".to_string(), "found".to_string(), 2),
+            ("white".to_string(), "absolute_pin".to_string(), "found".to_string(), 2),
+            ("white".to_string(), "pawn_fork".to_string(), "missed".to_string(), 5),
+        ];
+        let (motifs, total_found, total_missed, total_allowed, overall_pct) =
+            aggregate_tactic_counts(&rows);
+        assert_eq!((total_found, total_missed, total_allowed), (2, 0, 0));
+        assert_eq!(overall_pct, Some(100.0));
+        let abs_pin = motifs
+            .iter()
+            .find(|m| m.motif == TacticalMotif::AbsolutePin)
+            .unwrap();
+        assert!(!abs_pin.is_major);
+        assert_eq!(abs_pin.found, 2);
     }
 }
