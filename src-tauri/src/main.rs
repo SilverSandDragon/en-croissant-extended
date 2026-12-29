@@ -6,6 +6,7 @@
 mod chess;
 mod advanced_stats;
 mod advanced_stats_insights;
+mod advanced_stats_learning;
 mod advanced_stats_metrics;
 mod advanced_stats_tactics;
 mod db;
@@ -144,6 +145,9 @@ fn main() {
             advanced_stats::compute_tactics_stats,
             advanced_stats::get_insights_summary,
             advanced_stats::compute_insights_stats,
+            advanced_stats_learning::get_learning_plan,
+            advanced_stats_learning::get_custom_puzzles,
+            advanced_stats_learning::get_opening_practice_lines,
             move_explain::explain_game_moves,
             cancel_analysis,
             stop_engine,

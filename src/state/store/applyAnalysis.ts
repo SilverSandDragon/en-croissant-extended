@@ -48,6 +48,21 @@ export function applyAnalysis(state: TreeState, analysis: Analysis, options?: Re
                 gradeMove(state.report, node, parent, analysis, ply, options?.showVariations);
             }
             if (ply > 0 && hasGradingContext(analysis, ply)) {
+                const prevBestUci = analysis[ply - 1]!.best[0]?.uciMoves[0];
+                if (prevBestUci && parent) {
+                    const [prevPos] = positionFromFen(parent.fen);
+                    const parsedBest = parseUci(prevBestUci);
+                    if (prevPos && parsedBest) {
+                        try {
+                            node.bestMove = {
+                                uci: prevBestUci,
+                                san: makeSan(prevPos, parsedBest),
+                            };
+                        } catch {
+                            // Ignore invalid move from engine line
+                        }
+                    }
+                }
                 node.classification = classifyMove(
                     node,
                     parent,

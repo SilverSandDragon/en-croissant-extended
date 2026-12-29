@@ -9,7 +9,7 @@ import {
   Table,
   Text,
 } from "@mantine/core";
-import { IconMessageDots, IconRefresh, IconZoomCheck } from "@tabler/icons-react";
+import { IconMessageDots, IconPuzzle, IconRefresh, IconZoomCheck } from "@tabler/icons-react";
 import equal from "fast-deep-equal";
 import { useAtom, useAtomValue } from "jotai";
 import { memo, useCallback, useContext, useMemo, useState } from "react";
@@ -26,6 +26,7 @@ import { getGameStats } from "@/utils/chess";
 import { generateAndApplyExplanations } from "@/utils/explainGame";
 
 import ReportModal from "./ReportModal";
+import { ReviewMistakesModal } from "./ReviewMistakesModal";
 
 function ReportPanel() {
   const { t } = useTranslation();
@@ -39,6 +40,7 @@ function ReportPanel() {
   const inProgress = useStore(store, (s) => s.report.inProgress);
   const reportId = useStore(store, (s) => s.report.id);
   const [explaining, setExplaining] = useState(false);
+  const [reviewMistakesOpen, setReviewMistakesOpen] = useState(false);
 
   const stats = useMemo(() => getGameStats(root), [root]);
 
@@ -83,6 +85,11 @@ function ReportPanel() {
         reportingMode={reportingMode}
         closeReportingMode={closeReportingMode}
       />
+      <ReviewMistakesModal
+        opened={reviewMistakesOpen}
+        onClose={() => setReviewMistakesOpen(false)}
+        store={store}
+      />
       <Stack mb="lg" gap="xs" mr="xs">
         <Group justify="space-between" gap={4}>
           {compact && (
@@ -95,15 +102,26 @@ function ReportPanel() {
           )}
           <Group gap={6} style={{ width: compact ? "auto" : "100%" }}>
             {compact && (
-              <Button
-                size="xs"
-                variant="light"
-                loading={explaining}
-                leftSection={<IconMessageDots size={14} />}
-                onClick={() => void handleExplain()}
-              >
-                Explain moves
-              </Button>
+              <>
+                <Button
+                  size="xs"
+                  variant="light"
+                  color="teal"
+                  leftSection={<IconPuzzle size={14} />}
+                  onClick={() => setReviewMistakesOpen(true)}
+                >
+                  Review mistakes
+                </Button>
+                <Button
+                  size="xs"
+                  variant="light"
+                  loading={explaining}
+                  leftSection={<IconMessageDots size={14} />}
+                  onClick={() => void handleExplain()}
+                >
+                  Explain moves
+                </Button>
+              </>
             )}
             <div style={{ width: compact ? "auto" : "100%" }}>
               <ProgressButton

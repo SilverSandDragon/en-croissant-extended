@@ -14,6 +14,7 @@ import { Route as AccountsRouteImport } from './routes/accounts'
 import { Route as AdvancedStatsRouteImport } from './routes/advanced-stats'
 import { Route as EnginesRouteImport } from './routes/engines'
 import { Route as FilesRouteImport } from './routes/files'
+import { Route as LearningRouteImport } from './routes/learning'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as DatabasesIndexRouteImport } from './routes/databases/index'
 import { Route as DatabasesDatabaseIdRouteImport } from './routes/databases/$databaseId'
@@ -43,6 +44,11 @@ const FilesRoute = FilesRouteImport.update({
   path: '/files',
   getParentRoute: () => rootRouteImport,
 } as any)
+const LearningRoute = LearningRouteImport.update({
+  id: '/learning',
+  path: '/learning',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -65,6 +71,7 @@ export interface FileRoutesByFullPath {
   '/advanced-stats': typeof AdvancedStatsRoute
   '/engines': typeof EnginesRoute
   '/files': typeof FilesRoute
+  '/learning': typeof LearningRoute
   '/settings': typeof SettingsRoute
   '/databases/$databaseId': typeof DatabasesDatabaseIdRoute
   '/databases/': typeof DatabasesIndexRoute
@@ -75,6 +82,7 @@ export interface FileRoutesByTo {
   '/advanced-stats': typeof AdvancedStatsRoute
   '/engines': typeof EnginesRoute
   '/files': typeof FilesRoute
+  '/learning': typeof LearningRoute
   '/settings': typeof SettingsRoute
   '/databases/$databaseId': typeof DatabasesDatabaseIdRoute
   '/databases': typeof DatabasesIndexRoute
@@ -86,6 +94,7 @@ export interface FileRoutesById {
   '/advanced-stats': typeof AdvancedStatsRoute
   '/engines': typeof EnginesRoute
   '/files': typeof FilesRoute
+  '/learning': typeof LearningRoute
   '/settings': typeof SettingsRoute
   '/databases/$databaseId': typeof DatabasesDatabaseIdRoute
   '/databases/': typeof DatabasesIndexRoute
@@ -98,6 +107,7 @@ export interface FileRouteTypes {
     | '/advanced-stats'
     | '/engines'
     | '/files'
+    | '/learning'
     | '/settings'
     | '/databases/$databaseId'
     | '/databases/'
@@ -108,6 +118,7 @@ export interface FileRouteTypes {
     | '/advanced-stats'
     | '/engines'
     | '/files'
+    | '/learning'
     | '/settings'
     | '/databases/$databaseId'
     | '/databases'
@@ -118,6 +129,7 @@ export interface FileRouteTypes {
     | '/advanced-stats'
     | '/engines'
     | '/files'
+    | '/learning'
     | '/settings'
     | '/databases/$databaseId'
     | '/databases/'
@@ -129,6 +141,7 @@ export interface RootRouteChildren {
   AdvancedStatsRoute: typeof AdvancedStatsRoute
   EnginesRoute: typeof EnginesRoute
   FilesRoute: typeof FilesRoute
+  LearningRoute: typeof LearningRoute
   SettingsRoute: typeof SettingsRoute
   DatabasesDatabaseIdRoute: typeof DatabasesDatabaseIdRoute
   DatabasesIndexRoute: typeof DatabasesIndexRoute
@@ -171,6 +184,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof FilesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/learning': {
+      id: '/learning'
+      path: '/learning'
+      fullPath: '/learning'
+      preLoaderRoute: typeof LearningRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -201,6 +221,7 @@ const rootRouteChildren: RootRouteChildren = {
   AdvancedStatsRoute: AdvancedStatsRoute,
   EnginesRoute: EnginesRoute,
   FilesRoute: FilesRoute,
+  LearningRoute: LearningRoute,
   SettingsRoute: SettingsRoute,
   DatabasesDatabaseIdRoute: DatabasesDatabaseIdRoute,
   DatabasesIndexRoute: DatabasesIndexRoute,

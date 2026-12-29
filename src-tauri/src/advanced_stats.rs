@@ -733,7 +733,7 @@ pub fn save_completed_game(
     tx.commit()
 }
 
-fn date_in_range(date: Option<&str>, start_date: Option<&str>, end_date: Option<&str>) -> bool {
+pub(crate) fn date_in_range(date: Option<&str>, start_date: Option<&str>, end_date: Option<&str>) -> bool {
     if start_date.is_none() && end_date.is_none() {
         return true;
     }
@@ -753,7 +753,7 @@ fn date_in_range(date: Option<&str>, start_date: Option<&str>, end_date: Option<
     true
 }
 
-fn time_control_matches(bucket: &str, filter: &str) -> bool {
+pub(crate) fn time_control_matches(bucket: &str, filter: &str) -> bool {
     filter.is_empty() || filter == "all" || bucket == filter
 }
 
@@ -867,15 +867,15 @@ fn empty_summary(
     }
 }
 
-struct LatestGameRow {
-    game_id: i64,
-    game_fingerprint: String,
-    run_id: i64,
-    result: String,
-    reviewed_at: String,
-    engine_path: String,
-    budget_kind: String,
-    budget_value: u32,
+pub(crate) struct LatestGameRow {
+    pub(crate) game_id: i64,
+    pub(crate) game_fingerprint: String,
+    pub(crate) run_id: i64,
+    pub(crate) result: String,
+    pub(crate) reviewed_at: String,
+    pub(crate) engine_path: String,
+    pub(crate) budget_kind: String,
+    pub(crate) budget_value: u32,
 }
 
 pub fn build_summary_from_db(
@@ -1144,7 +1144,7 @@ pub fn build_summary_from_db(
     })
 }
 
-fn collect_latest_reviewed_games(
+pub(crate) fn collect_latest_reviewed_games(
     connection: &Connection,
     source_database: &str,
     engine_path_filter: Option<&str>,
@@ -1725,7 +1725,7 @@ pub fn compute_missing_insights_in_db(
 
 /// Detect the primary player in a personal database (appearing in >= 60% of games,
 /// case-insensitive) and map each game ID to the color that player had.
-fn detect_primary_player(
+pub(crate) fn detect_primary_player(
     game_dates: &[GameDateResult],
 ) -> (Option<String>, HashMap<i64, shakmaty::Color>) {
     if game_dates.is_empty() {

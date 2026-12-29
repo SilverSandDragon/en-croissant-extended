@@ -7,6 +7,7 @@ import {
   IconCpu,
   IconDatabase,
   IconFiles,
+  IconSchool,
   IconSettings,
   IconUser,
 } from "@tabler/icons-react";
@@ -49,13 +50,24 @@ const linksdata = [
   },
   { icon: IconCpu, label: "Engines", url: "/engines" },
   { icon: IconChartBar, label: "Advanced Stats", url: "/advanced-stats" },
+  { icon: IconSchool, label: "Learning", url: "/learning" },
 ];
 
 export function SideBar() {
   const { t } = useTranslation();
 
   const links = linksdata.map((link) => (
-    <NavbarLink {...link} label={link.url === "/advanced-stats" ? "Advanced stats" : t(`SideBar.${link.label}`)} key={link.label} />
+    <NavbarLink
+      {...link}
+      label={
+        link.url === "/advanced-stats"
+          ? "Advanced stats"
+          : link.url === "/learning"
+            ? "Learning"
+            : t(`SideBar.${link.label}`)
+      }
+      key={link.label}
+    />
   ));
 
   return (
