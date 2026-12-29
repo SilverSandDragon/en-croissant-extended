@@ -1,7 +1,7 @@
 use log::info;
 use serde::{Deserialize, Serialize};
 use shakmaty::{fen::Fen, san::San, Chess, EnPassantMode, Position, Setup};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lazy_static::lazy_static;
 use specta::Type;
@@ -95,6 +95,15 @@ fn fen_position_key(fen: &str) -> Option<String> {
 pub fn lookup_opening_by_fen(fen: &str) -> Option<(String, String)> {
     let key = fen_position_key(fen)?;
     OPENING_MAP.get(&key).cloned()
+}
+
+/// Fast O(1) check whether a position appears anywhere along any ECO opening line
+/// (including intermediate prefix plies like Ruy Lopez `4. Ba4` or Sicilian `4. Nxd4`).
+pub fn is_book_position(fen: &str) -> bool {
+    let Some(key) = fen_position_key(fen) else {
+        return false;
+    };
+    BOOK_POSITIONS.contains(&key)
 }
 
 #[tauri::command]
@@ -198,6 +207,32 @@ lazy_static! {
         }
         map
     };
+
+    static ref BOOK_POSITIONS: HashSet<String> = {
+        let mut set = HashSet::with_capacity(OPENINGS.len() * 4);
+        for tsv in TSV_DATA {
+            let mut rdr = csv::ReaderBuilder::new().delimiter(b'\t').from_reader(tsv);
+            for result in rdr.deserialize() {
+                let record: OpeningRecord = result.expect("Failed to deserialize opening");
+                let mut pos = Chess::default();
+                for token in record.pgn.split_whitespace() {
+                    if let Ok(san) = token.parse::<San>() {
+                        if let Ok(mv) = san.to_move(&pos) {
+                            pos.play_unchecked(mv);
+                            let fen = Fen::from_position(&pos, EnPassantMode::Legal);
+                            if let Some(key) = fen_position_key(&fen.to_string()) {
+                                set.insert(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in OPENING_MAP.keys() {
+            set.insert(key.clone());
+        }
+        set
+    };
 }
 
 #[cfg(test)]
@@ -210,5 +245,35 @@ mod tests {
             get_opening_from_fen("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR b kq - 1 2")
                 .unwrap();
         assert_eq!(opening, "Bongcloud Attack");
+    }
+
+    #[test]
+    fn prefix_positions_count_as_book_in_ruy_lopez_and_sicilian() {
+        // 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 (intermediate prefix not standalone in c.tsv)
+        let mut pos = Chess::default();
+        for m in ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4"] {
+            let san: San = m.parse().unwrap();
+            pos.play_unchecked(san.to_move(&pos).unwrap());
+        }
+        let ruy_fen = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
+        assert!(is_book_position(&ruy_fen));
+
+        // 1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 (intermediate prefix not standalone in b.tsv)
+        let mut sic = Chess::default();
+        for m in ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4"] {
+            let san: San = m.parse().unwrap();
+            sic.play_unchecked(san.to_move(&sic).unwrap());
+        }
+        let sic_fen = Fen::from_position(&sic, EnPassantMode::Legal).to_string();
+        assert!(is_book_position(&sic_fen));
+
+        // 1. b4 e5 (Polish intermediate prefix not standalone in a.tsv)
+        let mut pol = Chess::default();
+        for m in ["b4", "e5"] {
+            let san: San = m.parse().unwrap();
+            pol.play_unchecked(san.to_move(&pol).unwrap());
+        }
+        let pol_fen = Fen::from_position(&pol, EnPassantMode::Legal).to_string();
+        assert!(is_book_position(&pol_fen));
     }
 }

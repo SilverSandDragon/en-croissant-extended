@@ -11,7 +11,7 @@ use crate::advanced_stats_metrics::{
     PlyEvalRecord,
 };
 use crate::engine::parse_fen_to_position;
-use crate::opening::lookup_opening_by_fen;
+use crate::opening::{is_book_position, lookup_opening_by_fen};
 use serde::{Deserialize, Serialize};
 use shakmaty::{uci::UciMove, Chess, Color, Move, Position, Role};
 use specta::Type;
@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, HashMap};
 /// v2: uses legal-capture Static Exchange Evaluation (SEE) with king value 100
 /// so protected pieces near the enemy king are never misclassified as sacrifices.
 /// v3: detects engine-best underpromotions alongside piece sacrifices.
-pub const INSIGHTS_RULES_VERSION: i64 = 3;
+/// v4: counts intermediate ECO prefix positions in `BOOK_POSITIONS` so book streaks
+///     no longer cut off early on unnamed intermediate moves (e.g. Ruy Lopez `4. Ba4`).
+pub const INSIGHTS_RULES_VERSION: i64 = 4;
 
 const OPENING_MISTAKE_MIN_CP: f64 = 100.0;
 const OPENING_MISTAKE_MIN_WIN: f64 = 10.0;
@@ -489,7 +491,7 @@ pub fn compute_game_insights(
         .collect();
     let phases = get_game_phases(&phase_boards);
 
-    // 1. Opening book detection (consecutive plies matching ECO table starting from ply 1).
+    // 1. Opening book detection (consecutive plies matching any ECO position or prefix).
     let mut book_plies = 0u32;
     let mut eco: Option<String> = None;
     let mut opening_name: Option<String> = None;
@@ -501,11 +503,13 @@ pub fn compute_game_insights(
         if ply_row.ply > 40 {
             break;
         }
-        if let Some((e, name)) = lookup_opening_by_fen(&ply_row.fen) {
+        if is_book_position(&ply_row.fen) {
             book_plies += 1;
-            if name != "Starting Position" {
-                eco = Some(e);
-                opening_name = Some(name);
+            if let Some((e, name)) = lookup_opening_by_fen(&ply_row.fen) {
+                if name != "Starting Position" {
+                    eco = Some(e);
+                    opening_name = Some(name);
+                }
             }
         } else {
             book_open = false;

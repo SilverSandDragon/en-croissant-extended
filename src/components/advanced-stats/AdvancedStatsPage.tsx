@@ -1,5 +1,4 @@
 import {
-  Accordion,
   ActionIcon,
   Alert,
   Badge,
@@ -23,14 +22,26 @@ import {
   IconAlertCircle,
   IconBook2,
   IconCalendar,
+  IconChevronDown,
+  IconChevronUp,
+  IconClock,
   IconInfoCircle,
   IconRefresh,
   IconStar,
   IconStarFilled,
   IconZoomCheck,
 } from "@tabler/icons-react";
+import {
+  PEER_BENCHMARKS,
+  findPeerBandForElo,
+  gradeFromAcpl,
+  gradeFromAccuracy,
+  peerAccuracyForTimeControl,
+  type PeerBand,
+  type StatGrade,
+} from "./peerBenchmarks";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { appDataDir, join } from "@tauri-apps/api/path";
@@ -40,7 +51,8 @@ import { parsePgn } from "chessops/pgn";
 import { parseSan } from "chessops/san";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import useSWR from "swr";
-import { activeTabAtom, enginesAtom, is3dAtom, tabsAtom } from "@/state/atoms";
+import { activeTabAtom, enginesAtom, is3dAtom, sessionsAtom, tabsAtom } from "@/state/atoms";
+import type { Session } from "@/utils/session";
 import type { NormalizedGame } from "@/bindings";
 import { createTab } from "@/utils/tabs";
 import { positionFromFen } from "@/utils/chessops";
@@ -153,6 +165,10 @@ type AdvancedStatsSummary = {
   endDate: string | null;
   earliestGameDate: string | null;
   latestGameDate: string | null;
+  timeControlFilter: string;
+  timeControlCounts: Record<string, number>;
+  detectedPlayer: string | null;
+  playerAvgElo: number | null;
   totalDatabaseGames: number;
   totalAnalyzedGames: number;
   databaseWdl: DatabaseWdl;
@@ -564,6 +580,18 @@ type ReviewGame = {
   result: string;
 };
 
+const TIME_CONTROL_OPTIONS = [
+  { value: "all", label: "All time controls", shortLabel: "All" },
+  { value: "bullet", label: "Bullet (<3m)", shortLabel: "Bullet" },
+  { value: "blitz", label: "Blitz (3–8m)", shortLabel: "Blitz" },
+  { value: "rapid", label: "Rapid (10m+)", shortLabel: "Rapid" },
+  { value: "classical", label: "Classical (25m+)", shortLabel: "Classical" },
+  { value: "daily", label: "Daily", shortLabel: "Daily" },
+  { value: "unknown", label: "Unknown", shortLabel: "Unknown" },
+] as const;
+
+type TimeControlKey = (typeof TIME_CONTROL_OPTIONS)[number]["value"];
+
 const categories = [
   { id: "overview", label: "Overview", icon: "▦" },
   { id: "openings", label: "Openings", icon: "📚" },
@@ -690,11 +718,93 @@ function AccuracySummaryCard({
   );
 }
 
-function PhaseMetricTable({ summary }: { summary: AdvancedStatsSummary }) {
-  const rows: { label: string; split: SplitMetrics }[] = [
-    { label: "Opening", split: summary.phases.opening },
-    { label: "Middlegame", split: summary.phases.middlegame },
-    { label: "Endgame", split: summary.phases.endgame },
+function resolveLinkedSessionRating(
+  sessions: Session[],
+  filename: string | undefined,
+  timeControl: string,
+  counts: Record<string, number>,
+): { elo: number; label: string } | null {
+  if (!filename) return null;
+  const lowerFile = filename.toLowerCase();
+  const pickBucket = (available: Partial<Record<string, number | undefined>>): string | null => {
+    if (timeControl !== "all" && available[timeControl] != null) return timeControl;
+    const ranked = Object.entries(counts)
+      .filter(([tc, n]) => n > 0 && available[tc] != null)
+      .sort((a, b) => b[1] - a[1]);
+    if (ranked.length > 0) return ranked[0][0];
+    for (const fallback of ["rapid", "blitz", "bullet", "classical", "daily"]) {
+      if (available[fallback] != null) return fallback;
+    }
+    return null;
+  };
+  for (const session of sessions) {
+    if (session.chessCom?.username) {
+      const expected = `${session.chessCom.username.toLowerCase()}_chesscom.duckdb`;
+      if (lowerFile === expected) {
+        const s = session.chessCom.stats;
+        const map: Partial<Record<string, number | undefined>> = {
+          bullet: s.chess_bullet?.last.rating,
+          blitz: s.chess_blitz?.last.rating,
+          rapid: s.chess_rapid?.last.rating,
+          daily: s.chess_daily?.last.rating,
+        };
+        const bucket = pickBucket(map);
+        const elo = bucket ? map[bucket] : undefined;
+        if (elo != null && elo > 0) {
+          return { elo, label: `${session.chessCom.username} ${bucket} ${elo}` };
+        }
+      }
+    }
+    if (session.lichess?.account) {
+      const expected = `${session.lichess.account.username.toLowerCase()}_lichess.duckdb`;
+      if (lowerFile === expected) {
+        const p = session.lichess.account.perfs;
+        const map: Partial<Record<string, number | undefined>> = {
+          bullet: p?.bullet?.rating,
+          blitz: p?.blitz?.rating,
+          rapid: p?.rapid?.rating,
+          classical: p?.classical?.rating,
+          daily: p?.correspondence?.rating,
+        };
+        const bucket = pickBucket(map);
+        const elo = bucket ? map[bucket] : undefined;
+        if (elo != null && elo > 0) {
+          return { elo, label: `${session.lichess.account.username} ${bucket} ${elo}` };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function GradeBadge({ grade }: { grade: StatGrade | null }) {
+  if (!grade) {
+    return (
+      <Text size="xs" c="dimmed" ta="center">
+        —
+      </Text>
+    );
+  }
+  return (
+    <Tooltip label={grade.label} withArrow>
+      <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+        <MoveClassBadge classification={grade.classification} size={22} />
+      </div>
+    </Tooltip>
+  );
+}
+
+function PhaseMetricTable({
+  summary,
+  peerBand,
+}: {
+  summary: AdvancedStatsSummary;
+  peerBand: PeerBand;
+}) {
+  const rows: { label: string; split: SplitMetrics; peerAcpl: number }[] = [
+    { label: "Opening", split: summary.phases.opening, peerAcpl: peerBand.openingAcpl },
+    { label: "Middlegame", split: summary.phases.middlegame, peerAcpl: peerBand.middlegameAcpl },
+    { label: "Endgame", split: summary.phases.endgame, peerAcpl: peerBand.endgameAcpl },
   ];
   return (
     <Paper withBorder>
@@ -702,17 +812,22 @@ function PhaseMetricTable({ summary }: { summary: AdvancedStatsSummary }) {
         <Table.Thead>
           <Table.Tr>
             <Table.Th>Phase</Table.Th>
+            <Table.Th ta="center" w={68}>Grade</Table.Th>
             <Table.Th ta="right">Combined</Table.Th>
             <Table.Th ta="right">White</Table.Th>
             <Table.Th ta="right">Black</Table.Th>
             <Table.Th ta="right">ACPL</Table.Th>
+            <Table.Th ta="right">Peer ACPL</Table.Th>
             <Table.Th ta="right">Moves</Table.Th>
           </Table.Tr>
         </Table.Thead>
         <Table.Tbody>
-          {rows.map(({ label, split }) => (
+          {rows.map(({ label, split, peerAcpl }) => (
             <Table.Tr key={label}>
               <Table.Td fw={500}>{label}</Table.Td>
+              <Table.Td ta="center">
+                <GradeBadge grade={gradeFromAcpl(split.combined.avgCpl, peerAcpl)} />
+              </Table.Td>
               <Table.Td ta="right" fw={600} c={split.combined.accuracy != null ? "cyan.3" : "dimmed"}>
                 {fmtAccuracy(split.combined.accuracy)}
               </Table.Td>
@@ -726,6 +841,9 @@ function PhaseMetricTable({ summary }: { summary: AdvancedStatsSummary }) {
                 {split.combined.avgCpl != null ? split.combined.avgCpl.toFixed(1) : "—"}
               </Table.Td>
               <Table.Td ta="right" c="dimmed">
+                ~{peerAcpl}
+              </Table.Td>
+              <Table.Td ta="right" c="dimmed">
                 {split.combined.moveCount.toLocaleString()}
               </Table.Td>
             </Table.Tr>
@@ -736,48 +854,84 @@ function PhaseMetricTable({ summary }: { summary: AdvancedStatsSummary }) {
   );
 }
 
-function LivePhaseRow({ label, split }: { label: string; split: SplitMetrics }) {
+function ExpandChevron({ expanded }: { expanded: boolean }) {
   return (
-    <Table.Tr>
-      <Table.Td fw={500}>{label}</Table.Td>
-      <Table.Td>
-        <Badge size="xs" color={split.combined.accuracy != null ? "green" : "gray"} variant="light">
-          {split.combined.accuracy != null ? "Real" : "—"}
-        </Badge>
-      </Table.Td>
-      <Table.Td c={split.combined.accuracy != null ? "cyan.3" : "dimmed"} fw={600}>
-        {fmtAccuracy(split.combined.accuracy)}
-      </Table.Td>
-      <Table.Td>
-        <Accordion variant="default">
-          <Accordion.Item value={label}>
-            <Accordion.Control aria-label={`Details for ${label}`} />
-            <Accordion.Panel>
-              {split.combined.moveCount > 0 ? (
-                <Stack gap={4}>
+    <ActionIcon
+      component="span"
+      variant="subtle"
+      color="gray"
+      size="sm"
+      aria-label={expanded ? "Collapse details" : "Expand details"}
+      style={{ pointerEvents: "none" }}
+    >
+      {expanded ? <IconChevronUp size={16} /> : <IconChevronDown size={16} />}
+    </ActionIcon>
+  );
+}
+
+function LivePhaseRow({
+  label,
+  split,
+  peerAcpl,
+  expanded,
+  onToggle,
+}: {
+  label: string;
+  split: SplitMetrics;
+  peerAcpl: number;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <>
+      <Table.Tr onClick={onToggle} style={{ cursor: "pointer" }}>
+        <Table.Td fw={500}>{label}</Table.Td>
+        <Table.Td ta="center">
+          <GradeBadge grade={gradeFromAcpl(split.combined.avgCpl, peerAcpl)} />
+        </Table.Td>
+        <Table.Td ta="right" c={split.combined.accuracy != null ? "cyan.3" : "dimmed"} fw={600}>
+          {fmtAccuracy(split.combined.accuracy)}
+        </Table.Td>
+        <Table.Td ta="right" c="dimmed">
+          ~{peerAcpl} ACPL
+        </Table.Td>
+        <Table.Td ta="right" w={44}>
+          <ExpandChevron expanded={expanded} />
+        </Table.Td>
+      </Table.Tr>
+      {expanded && (
+        <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+          <Table.Td colSpan={5} py="xs" px="md">
+            {split.combined.moveCount > 0 ? (
+              <Stack gap={4}>
+                <Group gap="lg" wrap="wrap">
                   <Text size="xs">
-                    White: {fmtAccuracy(split.white.accuracy)} ({fmtCpl(split.white.avgCpl)},{" "}
-                    {split.white.moveCount.toLocaleString()} moves)
+                    <strong>White:</strong> {fmtAccuracy(split.white.accuracy)} (
+                    {fmtCpl(split.white.avgCpl)}, {split.white.moveCount.toLocaleString()} moves)
                   </Text>
                   <Text size="xs">
-                    Black: {fmtAccuracy(split.black.accuracy)} ({fmtCpl(split.black.avgCpl)},{" "}
-                    {split.black.moveCount.toLocaleString()} moves)
+                    <strong>Black:</strong> {fmtAccuracy(split.black.accuracy)} (
+                    {fmtCpl(split.black.avgCpl)}, {split.black.moveCount.toLocaleString()} moves)
                   </Text>
-                  <Text size="xs" c="dimmed">
-                    Computed from stored White-perspective evaluations using the report&apos;s phase
-                    boundaries and harmonic-mean accuracy formula.
+                  <Text size="xs">
+                    <strong>Combined:</strong> {fmtCpl(split.combined.avgCpl)} vs ~{peerAcpl} peer
+                    ACPL
                   </Text>
-                </Stack>
-              ) : (
+                </Group>
                 <Text size="xs" c="dimmed">
-                  Not enough evaluated moves in this phase for the selected timeframe.
+                  Computed from stored White-perspective evaluations using the report&apos;s phase
+                  boundaries and harmonic-mean accuracy formula.
                 </Text>
-              )}
-            </Accordion.Panel>
-          </Accordion.Item>
-        </Accordion>
-      </Table.Td>
-    </Table.Tr>
+              </Stack>
+            ) : (
+              <Text size="xs" c="dimmed">
+                Not enough evaluated moves in this phase for the selected timeframe.
+              </Text>
+            )}
+          </Table.Td>
+        </Table.Tr>
+      )}
+    </>
   );
 }
 
@@ -793,6 +947,13 @@ export default function AdvancedStatsPage() {
   const tacticsRequestSeq = useRef(0);
   const [structureFilter, setStructureFilter] = useState<string>("all");
   const [sacrificeFilter, setSacrificeFilter] = useState<string>("all");
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
+  const toggleRow = (key: string) =>
+    setExpandedRows((prev) => ({ ...prev, [key]: !prev[key] }));
+  const [peerBandId, setPeerBandId] = useState<string>(
+    () => localStorage.getItem("advanced-stats-peer-elo") ?? "auto",
+  );
+  const [showPeerTable, setShowPeerTable] = useState(false);
   const [insightsSummary, setInsightsSummary] = useState<InsightsSummary | null>(null);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsComputing, setInsightsComputing] = useState(false);
@@ -804,6 +965,13 @@ export default function AdvancedStatsPage() {
       return saved as TimeframeKey;
     }
     return "90d";
+  });
+  const [timeControl, setTimeControl] = useState<TimeControlKey>(() => {
+    const saved = localStorage.getItem("advanced-stats-time-control");
+    if (saved && TIME_CONTROL_OPTIONS.some((opt) => opt.value === saved)) {
+      return saved as TimeControlKey;
+    }
+    return "all";
   });
   const { startDate, endDate } = useMemo(() => getDateRange(timeframe), [timeframe]);
 
@@ -834,6 +1002,7 @@ export default function AdvancedStatsPage() {
   const [openingGameKey, setOpeningGameKey] = useState<string | null>(null);
   const database = usableDatabases.find((db) => db.file === databaseFile);
   const engines = useAtomValue(enginesAtom) ?? [];
+  const sessions = useAtomValue(sessionsAtom);
   const is3d = useAtomValue(is3dAtom);
   const engine = engines.find((item) => item.type === "local" && item.enabled !== false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -884,6 +1053,7 @@ export default function AdvancedStatsPage() {
           depth: enginePath ? REVIEW_DEPTH : null,
           startDate,
           endDate,
+          timeControl,
         });
         if (seq === summaryRequestSeq.current) {
           setSummary(result);
@@ -898,7 +1068,7 @@ export default function AdvancedStatsPage() {
         }
       }
     },
-    [database?.file, engine, getStatsPath, startDate, endDate],
+    [database?.file, engine, getStatsPath, startDate, endDate, timeControl],
   );
 
   useEffect(() => {
@@ -925,6 +1095,7 @@ export default function AdvancedStatsPage() {
           depth: enginePath ? REVIEW_DEPTH : null,
           startDate,
           endDate,
+          timeControl,
         });
         if (seq === tacticsRequestSeq.current) {
           setTacticsSummary(result);
@@ -939,7 +1110,7 @@ export default function AdvancedStatsPage() {
         }
       }
     },
-    [database?.file, engine, getStatsPath, startDate, endDate],
+    [database?.file, engine, getStatsPath, startDate, endDate, timeControl],
   );
 
   useEffect(() => {
@@ -968,6 +1139,7 @@ export default function AdvancedStatsPage() {
           depth: enginePath ? REVIEW_DEPTH : null,
           startDate,
           endDate,
+          timeControl,
           structureFilter,
           sacrificeFilter,
         });
@@ -984,7 +1156,16 @@ export default function AdvancedStatsPage() {
         }
       }
     },
-    [database?.file, engine, getStatsPath, startDate, endDate, structureFilter, sacrificeFilter],
+    [
+      database?.file,
+      engine,
+      getStatsPath,
+      startDate,
+      endDate,
+      timeControl,
+      structureFilter,
+      sacrificeFilter,
+    ],
   );
 
   useEffect(() => {
@@ -1047,6 +1228,7 @@ export default function AdvancedStatsPage() {
         depth: enginePath ? REVIEW_DEPTH : null,
         startDate,
         endDate,
+        timeControl,
         structureFilter,
         sacrificeFilter,
       });
@@ -1072,6 +1254,7 @@ export default function AdvancedStatsPage() {
         depth: enginePath ? REVIEW_DEPTH : null,
         startDate,
         endDate,
+        timeControl,
       });
       setTacticsSummary(result);
     } catch (error) {
@@ -1362,6 +1545,33 @@ export default function AdvancedStatsPage() {
     localStorage.setItem("advanced-stats-timeframe", next);
   };
 
+  const chooseTimeControl = (value: string | null) => {
+    if (!value) return;
+    const next = value as TimeControlKey;
+    setTimeControl(next);
+    localStorage.setItem("advanced-stats-time-control", next);
+  };
+
+  const timeControlSelectData = useMemo(() => {
+    const counts = summary?.timeControlCounts ?? {};
+    const totalInRange = Object.values(counts).reduce((sum, c) => sum + c, 0);
+    return TIME_CONTROL_OPTIONS.filter(
+      (opt) =>
+        opt.value === "all" ||
+        opt.value === "bullet" ||
+        opt.value === "blitz" ||
+        opt.value === "rapid" ||
+        (counts[opt.value] ?? 0) > 0 ||
+        timeControl === opt.value,
+    ).map((opt) => {
+      const count = opt.value === "all" ? totalInRange : (counts[opt.value] ?? 0);
+      return {
+        value: opt.value,
+        label: summary ? `${opt.label} (${count.toLocaleString()})` : opt.label,
+      };
+    });
+  }, [summary, timeControl]);
+
   const current = categories.find((category) => category.id === selected)!;
   const wdl = summary?.databaseWdl;
   const totalDbGames = summary?.totalDatabaseGames ?? database?.game_count ?? 0;
@@ -1429,6 +1639,36 @@ export default function AdvancedStatsPage() {
 
   const activeTimeframeLabel =
     TIMEFRAME_OPTIONS.find((opt) => opt.value === timeframe)?.label ?? "All time";
+  const activeTimeControlShort =
+    TIME_CONTROL_OPTIONS.find((opt) => opt.value === timeControl)?.shortLabel ?? "All";
+  const linkedRating = useMemo(
+    () =>
+      resolveLinkedSessionRating(
+        sessions,
+        database?.filename,
+        timeControl,
+        summary?.timeControlCounts ?? {},
+      ),
+    [sessions, database?.filename, timeControl, summary?.timeControlCounts],
+  );
+  const activeAutoElo = linkedRating?.elo ?? summary?.playerAvgElo ?? null;
+  const activeAutoLabel = linkedRating
+    ? `Auto (${linkedRating.label})`
+    : summary?.playerAvgElo != null
+      ? `Auto (avg ${summary.playerAvgElo})`
+      : "Auto (1200–1399)";
+  const peerBand = useMemo(() => {
+    if (peerBandId !== "auto") {
+      return PEER_BENCHMARKS.find((b) => b.id === peerBandId) ?? findPeerBandForElo(activeAutoElo);
+    }
+    return findPeerBandForElo(activeAutoElo);
+  }, [peerBandId, activeAutoElo]);
+  const peerTargetAccuracy = peerAccuracyForTimeControl(peerBand, timeControl);
+  const choosePeerBand = (value: string | null) => {
+    if (!value) return;
+    setPeerBandId(value);
+    localStorage.setItem("advanced-stats-peer-elo", value);
+  };
 
   return (
     <Group align="stretch" gap={0} h="100%" wrap="nowrap">
@@ -1460,6 +1700,15 @@ export default function AdvancedStatsPage() {
               onChange={(value) => value && setDatabaseFile(value)}
               leftSection={<IconBook2 size={16} />}
               style={{ minWidth: 260 }}
+            />
+            <Select
+              label="Time control"
+              data={timeControlSelectData}
+              value={timeControl}
+              onChange={chooseTimeControl}
+              leftSection={<IconClock size={16} />}
+              allowDeselect={false}
+              style={{ minWidth: 205 }}
             />
             <Select
               label="Timeframe"
@@ -1686,7 +1935,7 @@ export default function AdvancedStatsPage() {
             {selected === "overview" && summary && summary.overall.combined.accuracy != null && (
               <Badge variant="light" color="cyan" size="lg">
                 {fmtAccuracy(summary.overall.combined.accuracy)} combined accuracy ·{" "}
-                {activeTimeframeLabel}
+                {timeControl === "all" ? activeTimeframeLabel : `${activeTimeControlShort} · ${activeTimeframeLabel}`}
               </Badge>
             )}
             {selected === "brilliant" && insightsSummary && insightsSummary.analyzedGames > 0 && (
@@ -1779,20 +2028,113 @@ export default function AdvancedStatsPage() {
               </Card>
 
               <Stack gap="xs">
-                <Group justify="space-between">
-                  <Title order={4}>Accuracy by Phase</Title>
-                  <Text size="xs" c="dimmed">
-                    Same phase boundaries and harmonic-mean formula as the Game Report
-                  </Text>
+                <Group justify="space-between" wrap="wrap" gap="xs">
+                  <Group gap="xs" align="baseline">
+                    <Title order={4}>Accuracy by Phase</Title>
+                    <Text size="xs" c="dimmed">
+                      Compared to {peerBand.label} Elo peers
+                      {peerBandId === "auto" && linkedRating
+                        ? ` (current ${linkedRating.label})`
+                        : peerBandId === "auto" && summary.playerAvgElo != null
+                          ? ` (avg ${summary.playerAvgElo})`
+                          : ""}
+                    </Text>
+                  </Group>
+                  <Group gap="xs">
+                    <Select
+                      size="xs"
+                      aria-label="Peer Elo band"
+                      value={peerBandId}
+                      onChange={choosePeerBand}
+                      allowDeselect={false}
+                      style={{ minWidth: 215 }}
+                      data={[
+                        {
+                          value: "auto",
+                          label: activeAutoLabel,
+                        },
+                        ...PEER_BENCHMARKS.map((b) => ({ value: b.id, label: `Elo ${b.label}` })),
+                      ]}
+                    />
+                    <Button
+                      size="xs"
+                      variant="light"
+                      onClick={() => setShowPeerTable((v) => !v)}
+                    >
+                      {showPeerTable ? "Hide Elo table" : "Elo reference table"}
+                    </Button>
+                  </Group>
                 </Group>
-                <PhaseMetricTable summary={summary} />
+                <PhaseMetricTable summary={summary} peerBand={peerBand} />
+                {showPeerTable && (
+                  <Paper withBorder p="sm">
+                    <Stack gap="xs">
+                      <Group justify="space-between" wrap="wrap" gap="xs">
+                        <Text size="sm" fw={600}>
+                          Peer Benchmarks by Elo (Published Reference)
+                        </Text>
+                        <Badge size="xs" variant="light" color="gray">
+                          Lichess Open DB studies (approx.)
+                        </Badge>
+                      </Group>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Rating Band</Table.Th>
+                            <Table.Th ta="right">Overall ACPL</Table.Th>
+                            <Table.Th ta="right">Opening ACPL</Table.Th>
+                            <Table.Th ta="right">Middlegame ACPL</Table.Th>
+                            <Table.Th ta="right">Endgame ACPL</Table.Th>
+                            <Table.Th ta="right">Rapid Acc.</Table.Th>
+                            <Table.Th ta="right">Blitz Acc.</Table.Th>
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {PEER_BENCHMARKS.map((b) => {
+                            const active = b.id === peerBand.id;
+                            return (
+                              <Table.Tr
+                                key={b.id}
+                                onClick={() => choosePeerBand(b.id)}
+                                style={{
+                                  cursor: "pointer",
+                                  backgroundColor: active
+                                    ? "var(--mantine-primary-color-light)"
+                                    : undefined,
+                                }}
+                              >
+                                <Table.Td fw={active ? 700 : 500}>
+                                  {b.label} {active ? "←" : ""}
+                                </Table.Td>
+                                <Table.Td ta="right">~{b.overallAcpl}</Table.Td>
+                                <Table.Td ta="right">~{b.openingAcpl}</Table.Td>
+                                <Table.Td ta="right">~{b.middlegameAcpl}</Table.Td>
+                                <Table.Td ta="right">~{b.endgameAcpl}</Table.Td>
+                                <Table.Td ta="right">~{b.rapidAccuracyPct}%</Table.Td>
+                                <Table.Td ta="right">~{b.blitzAccuracyPct}%</Table.Td>
+                              </Table.Tr>
+                            );
+                          })}
+                        </Table.Tbody>
+                      </Table>
+                      <Text size="xs" c="dimmed">
+                        Lower ACPL is better. Sources: published Lichess open-database ACPL tables
+                        (blackboxchess.app, chessvox.com) and Rapid/Blitz accuracy summaries
+                        (kingchess.io). Chess.com ratings typically sit ~150–300 points lower than
+                        Lichess. No public peer tables exist for tactical motif conversion rates,
+                        book lengths, or custom strategy proxies, so those show &ldquo;—&rdquo;
+                        instead of estimates.
+                      </Text>
+                    </Stack>
+                  </Paper>
+                )}
               </Stack>
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
                 All 5 stages implemented: database W/D/L, overall &amp; phase accuracy, daily
                 timeframe charts, tactical motif detectors (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 2}`), opening-book stats,
                 endgame material families, transparent strategy indicators, and heuristic brilliant
-                candidates (`Insights v{insightsSummary?.insightsRulesVersion ?? 3}`).
+                candidates (`Insights v{insightsSummary?.insightsRulesVersion ?? 4}`).
               </Alert>
             </Stack>
           )}
@@ -1927,10 +2269,10 @@ export default function AdvancedStatsPage() {
                     <Table.Tr>
                       <Table.Th>Motif</Table.Th>
                       <Table.Th w={90}>Status</Table.Th>
-                      <Table.Th w={140}>
+                      <Table.Th w={160}>
                         {tacticsMode === "found" ? "Conversion" : "Allowed"}
                       </Table.Th>
-                      <Table.Th w={90}>Details</Table.Th>
+                      <Table.Th w={44} />
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -1943,93 +2285,105 @@ export default function AdvancedStatsPage() {
                       const hasData =
                         row !== undefined &&
                         (tacticsMode === "found" ? row.opportunities > 0 : row.allowed > 0);
+                      const rowKey = `tactic:${motifKey}`;
+                      const isExpanded = !!expandedRows[rowKey];
                       return (
-                        <Table.Tr key={motifKey}>
-                          <Table.Td fw={500}>{meta.label}</Table.Td>
-                          <Table.Td>
-                            <Badge
-                              size="xs"
-                              color={hasData ? "green" : "gray"}
-                              variant="light"
-                            >
-                              {hasData ? "Est." : "—"}
-                            </Badge>
-                          </Table.Td>
-                          <Table.Td c={hasData ? "cyan.3" : "dimmed"} fw={600}>
-                            {tacticsMode === "found"
-                              ? row && row.opportunities > 0
-                                ? `${fmtAccuracy(row.conversionPct)} (${row.found}/${row.opportunities})`
-                                : "—"
-                              : row && row.allowed > 0
-                                ? row.allowed.toLocaleString()
-                                : row
-                                  ? "0"
-                                  : "—"}
-                          </Table.Td>
-                          <Table.Td>
-                            <Accordion variant="default">
-                              <Accordion.Item value={motifKey}>
-                                <Accordion.Control aria-label={`Details for ${meta.label}`} />
-                                <Accordion.Panel>
-                                  <Stack gap={4}>
-                                    <Text size="xs">{meta.description}</Text>
-                                    {row && (
-                                      <>
-                                        <Text size="xs" c="dimmed">
-                                          White: {row.whiteFound} found · {row.whiteMissed} missed ·{" "}
-                                          {row.whiteAllowed} allowed
-                                        </Text>
-                                        <Text size="xs" c="dimmed">
-                                          Black: {row.blackFound} found · {row.blackMissed} missed ·{" "}
-                                          {row.blackAllowed} allowed
-                                        </Text>
-                                      </>
-                                    )}
-                                  </Stack>
-                                </Accordion.Panel>
-                              </Accordion.Item>
-                            </Accordion>
-                          </Table.Td>
-                        </Table.Tr>
+                        <Fragment key={motifKey}>
+                          <Table.Tr
+                            onClick={() => toggleRow(rowKey)}
+                            style={{ cursor: "pointer" }}
+                          >
+                            <Table.Td fw={500}>{meta.label}</Table.Td>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                color={hasData ? "green" : "gray"}
+                                variant="light"
+                              >
+                                {hasData ? "Est." : "—"}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td c={hasData ? "cyan.3" : "dimmed"} fw={600}>
+                              {tacticsMode === "found"
+                                ? row && row.opportunities > 0
+                                  ? `${fmtAccuracy(row.conversionPct)} (${row.found}/${row.opportunities})`
+                                  : "—"
+                                : row && row.allowed > 0
+                                  ? row.allowed.toLocaleString()
+                                  : row
+                                    ? "0"
+                                    : "—"}
+                            </Table.Td>
+                            <Table.Td ta="right" w={44}>
+                              <ExpandChevron expanded={isExpanded} />
+                            </Table.Td>
+                          </Table.Tr>
+                          {isExpanded && (
+                            <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                              <Table.Td colSpan={4} py="xs" px="md">
+                                <Stack gap={4}>
+                                  <Text size="xs">{meta.description}</Text>
+                                  {row && (
+                                    <Group gap="lg" wrap="wrap">
+                                      <Text size="xs" c="dimmed">
+                                        <strong>White:</strong> {row.whiteFound} found ·{" "}
+                                        {row.whiteMissed} missed · {row.whiteAllowed} allowed
+                                      </Text>
+                                      <Text size="xs" c="dimmed">
+                                        <strong>Black:</strong> {row.blackFound} found ·{" "}
+                                        {row.blackMissed} missed · {row.blackAllowed} allowed
+                                      </Text>
+                                    </Group>
+                                  )}
+                                </Stack>
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                        </Fragment>
                       );
                     })}
-                    <Table.Tr>
-                      <Table.Td fw={500}>Brilliant sacrifices</Table.Td>
-                      <Table.Td>
-                        <Badge
-                          size="xs"
-                          color={insightsSummary && insightsSummary.analyzedGames > 0 ? "teal" : "gray"}
-                          variant="light"
-                        >
-                          {insightsSummary && insightsSummary.analyzedGames > 0 ? "Est." : "—"}
-                        </Badge>
-                      </Table.Td>
-                      <Table.Td c={insightsSummary && insightsSummary.brilliantCount > 0 ? "cyan.3" : "dimmed"} fw={600}>
-                        {insightsSummary && insightsSummary.analyzedGames > 0
-                          ? `${insightsSummary.brilliantCount.toLocaleString()} candidates`
-                          : "—"}
-                      </Table.Td>
-                      <Table.Td>
-                        <Accordion variant="default">
-                          <Accordion.Item value="brilliant_sacrifices">
-                            <Accordion.Control aria-label="Details for Brilliant sacrifices" />
-                            <Accordion.Panel>
-                              <Text size="xs" c="dimmed">
-                                Heuristic engine-best sacrifices (`MultiPV=1` caveat). Open the
-                                Brilliant Moves tab to inspect candidate positions.
-                              </Text>
-                            </Accordion.Panel>
-                          </Accordion.Item>
-                        </Accordion>
-                      </Table.Td>
-                    </Table.Tr>
+                    <Fragment>
+                      <Table.Tr
+                        onClick={() => toggleRow("tactic:brilliant_sacrifices")}
+                        style={{ cursor: "pointer" }}
+                      >
+                        <Table.Td fw={500}>Brilliant sacrifices</Table.Td>
+                        <Table.Td>
+                          <Badge
+                            size="xs"
+                            color={insightsSummary && insightsSummary.analyzedGames > 0 ? "teal" : "gray"}
+                            variant="light"
+                          >
+                            {insightsSummary && insightsSummary.analyzedGames > 0 ? "Est." : "—"}
+                          </Badge>
+                        </Table.Td>
+                        <Table.Td c={insightsSummary && insightsSummary.brilliantCount > 0 ? "cyan.3" : "dimmed"} fw={600}>
+                          {insightsSummary && insightsSummary.analyzedGames > 0
+                            ? `${insightsSummary.brilliantCount.toLocaleString()} candidates`
+                            : "—"}
+                        </Table.Td>
+                        <Table.Td ta="right" w={44}>
+                          <ExpandChevron expanded={!!expandedRows["tactic:brilliant_sacrifices"]} />
+                        </Table.Td>
+                      </Table.Tr>
+                      {expandedRows["tactic:brilliant_sacrifices"] && (
+                        <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                          <Table.Td colSpan={4} py="xs" px="md">
+                            <Text size="xs" c="dimmed">
+                              Heuristic engine-best sacrifices (`MultiPV=1` caveat). Open the
+                              Brilliant Moves tab to inspect candidate positions.
+                            </Text>
+                          </Table.Td>
+                        </Table.Tr>
+                      )}
+                    </Fragment>
                   </Table.Tbody>
                 </Table>
               </Paper>
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
                 Tactical motifs are deterministic heuristic estimates computed from saved Stockfish
-                evaluations and best moves (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 1}`).
+                evaluations and best moves (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 2}`).
                 Found conversion = found / (found + missed).
               </Alert>
             </Stack>
@@ -2132,63 +2486,78 @@ export default function AdvancedStatsPage() {
                   </Card>
 
                   <Stack gap="xs">
-                    <Title order={4}>Opening Stats</Title>
+                    <Group justify="space-between" align="baseline" wrap="wrap" gap="xs">
+                      <Title order={4}>Opening Stats</Title>
+                      <Text size="xs" c="dimmed">
+                        Grades vs {peerBand.label} Elo peer ACPL (published Lichess study)
+                      </Text>
+                    </Group>
                     <Paper withBorder>
                       <Table highlightOnHover>
                         <Table.Thead>
                           <Table.Tr>
                             <Table.Th>Stat</Table.Th>
-                            <Table.Th w={90}>Status</Table.Th>
-                            <Table.Th w={110}>Value</Table.Th>
-                            <Table.Th w={90}>Details</Table.Th>
+                            <Table.Th ta="center" w={72}>Grade</Table.Th>
+                            <Table.Th ta="right" w={110}>You</Table.Th>
+                            <Table.Th ta="right" w={110}>Peers</Table.Th>
+                            <Table.Th w={44} />
                           </Table.Tr>
                         </Table.Thead>
                         <Table.Tbody>
                           {summary && (
-                            <LivePhaseRow label="Opening accuracy" split={summary.phases.opening} />
+                            <LivePhaseRow
+                              label="Opening accuracy"
+                              split={summary.phases.opening}
+                              peerAcpl={peerBand.openingAcpl}
+                              expanded={!!expandedRows["opening:accuracy"]}
+                              onToggle={() => toggleRow("opening:accuracy")}
+                            />
                           )}
-                          <Table.Tr>
+                          <Table.Tr
+                            onClick={() => toggleRow("opening:avg_book")}
+                            style={{ cursor: "pointer" }}
+                          >
                             <Table.Td fw={500}>Avg. number of book moves</Table.Td>
-                            <Table.Td>
-                              <Badge
-                                size="xs"
-                                color={insightsSummary?.avgBookMoves != null ? "green" : "gray"}
-                                variant="light"
-                              >
-                                {insightsSummary?.avgBookMoves != null ? "Real" : "—"}
-                              </Badge>
+                            <Table.Td ta="center">
+                              <GradeBadge grade={null} />
                             </Table.Td>
-                            <Table.Td c={insightsSummary?.avgBookMoves != null ? "cyan.3" : "dimmed"} fw={600}>
+                            <Table.Td
+                              ta="right"
+                              c={insightsSummary?.avgBookMoves != null ? "cyan.3" : "dimmed"}
+                              fw={600}
+                            >
                               {insightsSummary?.avgBookMoves != null
                                 ? insightsSummary.avgBookMoves.toFixed(1)
                                 : "—"}
                             </Table.Td>
-                            <Table.Td>
-                              <Accordion variant="default">
-                                <Accordion.Item value="avg_book">
-                                  <Accordion.Control aria-label="Details for Avg. book moves" />
-                                  <Accordion.Panel>
-                                    <Text size="xs" c="dimmed">
-                                      Average consecutive full moves matching En Croissant&apos;s
-                                      embedded ECO opening database (a.tsv–e.tsv + FRC).
-                                    </Text>
-                                  </Accordion.Panel>
-                                </Accordion.Item>
-                              </Accordion>
+                            <Table.Td ta="right" c="dimmed">
+                              —
+                            </Table.Td>
+                            <Table.Td ta="right" w={44}>
+                              <ExpandChevron expanded={!!expandedRows["opening:avg_book"]} />
                             </Table.Td>
                           </Table.Tr>
-                          <Table.Tr>
+                          {expandedRows["opening:avg_book"] && (
+                            <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                              <Table.Td colSpan={5} py="xs" px="md">
+                                <Text size="xs" c="dimmed">
+                                  Average consecutive full moves matching any position or prefix in
+                                  En Croissant&apos;s embedded ECO opening tree (a.tsv–e.tsv + FRC).
+                                  No global peer table is published for this database.
+                                </Text>
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                          <Table.Tr
+                            onClick={() => toggleRow("opening:avg_mistakes")}
+                            style={{ cursor: "pointer" }}
+                          >
                             <Table.Td fw={500}>Avg. opening mistakes</Table.Td>
-                            <Table.Td>
-                              <Badge
-                                size="xs"
-                                color={insightsSummary?.avgOpeningMistakes != null ? "green" : "gray"}
-                                variant="light"
-                              >
-                                {insightsSummary?.avgOpeningMistakes != null ? "Real" : "—"}
-                              </Badge>
+                            <Table.Td ta="center">
+                              <GradeBadge grade={null} />
                             </Table.Td>
                             <Table.Td
+                              ta="right"
                               c={insightsSummary?.avgOpeningMistakes != null ? "cyan.3" : "dimmed"}
                               fw={600}
                             >
@@ -2196,20 +2565,23 @@ export default function AdvancedStatsPage() {
                                 ? insightsSummary.avgOpeningMistakes.toFixed(2)
                                 : "—"}
                             </Table.Td>
-                            <Table.Td>
-                              <Accordion variant="default">
-                                <Accordion.Item value="avg_mistakes">
-                                  <Accordion.Control aria-label="Details for Avg. opening mistakes" />
-                                  <Accordion.Panel>
-                                    <Text size="xs" c="dimmed">
-                                      Moves within book length + 2 plies losing &gt;= 100 cp or &gt;=
-                                      10% win chance.
-                                    </Text>
-                                  </Accordion.Panel>
-                                </Accordion.Item>
-                              </Accordion>
+                            <Table.Td ta="right" c="dimmed">
+                              —
+                            </Table.Td>
+                            <Table.Td ta="right" w={44}>
+                              <ExpandChevron expanded={!!expandedRows["opening:avg_mistakes"]} />
                             </Table.Td>
                           </Table.Tr>
+                          {expandedRows["opening:avg_mistakes"] && (
+                            <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                              <Table.Td colSpan={5} py="xs" px="md">
+                                <Text size="xs" c="dimmed">
+                                  Moves within book length + 2 plies losing &gt;= 100 cp or &gt;=
+                                  10% win chance.
+                                </Text>
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
                         </Table.Tbody>
                       </Table>
                     </Paper>
@@ -2236,8 +2608,10 @@ export default function AdvancedStatsPage() {
                             <Table.Th ta="right">
                               {insightsSummary?.detectedPlayer ? "Score %" : "White Score %"}
                             </Table.Th>
+                            <Table.Th ta="center" w={68}>Grade</Table.Th>
                             <Table.Th ta="right">Avg Book</Table.Th>
                             <Table.Th ta="right">Accuracy</Table.Th>
+                            <Table.Th ta="right">Peers</Table.Th>
                           </Table.Tr>
                         </Table.Thead>
                         <Table.Tbody>
@@ -2255,17 +2629,25 @@ export default function AdvancedStatsPage() {
                                 <Table.Td ta="right" c="dimmed">
                                   {row.scorePct.toFixed(1)}%
                                 </Table.Td>
+                                <Table.Td ta="center">
+                                  <GradeBadge
+                                    grade={gradeFromAccuracy(row.accuracy, peerTargetAccuracy)}
+                                  />
+                                </Table.Td>
                                 <Table.Td ta="right" c="dimmed">
                                   {row.avgBookMoves.toFixed(1)}
                                 </Table.Td>
                                 <Table.Td ta="right" fw={600} c="cyan.3">
                                   {fmtAccuracy(row.accuracy)}
                                 </Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  ~{peerTargetAccuracy}%
+                                </Table.Td>
                               </Table.Tr>
                             ))
                           ) : (
                             <Table.Tr>
-                              <Table.Td colSpan={6} ta="center" c="dimmed">
+                              <Table.Td colSpan={8} ta="center" c="dimmed">
                                 Click Calculate insights to populate opening-family stats.
                               </Table.Td>
                             </Table.Tr>
@@ -2358,15 +2740,22 @@ export default function AdvancedStatsPage() {
                   </Stack>
 
                   <Stack gap="xs">
-                    <Title order={4}>Endgame Accuracy by Theme</Title>
+                    <Group justify="space-between" align="baseline" wrap="wrap" gap="xs">
+                      <Title order={4}>Endgame Accuracy by Theme</Title>
+                      <Text size="xs" c="dimmed">
+                        Grades vs {peerBand.label} Elo peer endgame ACPL (~{peerBand.endgameAcpl})
+                      </Text>
+                    </Group>
                     <Paper withBorder>
                       <Table highlightOnHover>
                         <Table.Thead>
                           <Table.Tr>
                             <Table.Th>Family</Table.Th>
+                            <Table.Th ta="center" w={68}>Grade</Table.Th>
                             <Table.Th ta="right">Games</Table.Th>
                             <Table.Th ta="right">Moves</Table.Th>
                             <Table.Th ta="right">ACPL</Table.Th>
+                            <Table.Th ta="right">Peer ACPL</Table.Th>
                             <Table.Th ta="right">Accuracy</Table.Th>
                           </Table.Tr>
                         </Table.Thead>
@@ -2374,6 +2763,14 @@ export default function AdvancedStatsPage() {
                           {summary && (
                             <Table.Tr>
                               <Table.Td fw={600}>Overall endgame accuracy</Table.Td>
+                              <Table.Td ta="center">
+                                <GradeBadge
+                                  grade={gradeFromAcpl(
+                                    summary.phases.endgame.combined.avgCpl,
+                                    peerBand.endgameAcpl,
+                                  )}
+                                />
+                              </Table.Td>
                               <Table.Td ta="right">
                                 {insightsSummary ? insightsSummary.endgameGames.toLocaleString() : "—"}
                               </Table.Td>
@@ -2385,6 +2782,9 @@ export default function AdvancedStatsPage() {
                                   ? summary.phases.endgame.combined.avgCpl.toFixed(1)
                                   : "—"}
                               </Table.Td>
+                              <Table.Td ta="right" c="dimmed">
+                                ~{peerBand.endgameAcpl}
+                              </Table.Td>
                               <Table.Td ta="right" fw={700} c="cyan.3">
                                 {fmtAccuracy(summary.phases.endgame.combined.accuracy)}
                               </Table.Td>
@@ -2393,12 +2793,20 @@ export default function AdvancedStatsPage() {
                           {insightsSummary?.endgameFamilies.map((fam) => (
                             <Table.Tr key={fam.family}>
                               <Table.Td>{fam.label}</Table.Td>
+                              <Table.Td ta="center">
+                                <GradeBadge
+                                  grade={gradeFromAcpl(fam.avgCpl, peerBand.endgameAcpl)}
+                                />
+                              </Table.Td>
                               <Table.Td ta="right">{fam.games.toLocaleString()}</Table.Td>
                               <Table.Td ta="right" c="dimmed">
                                 {fam.moveCount.toLocaleString()}
                               </Table.Td>
                               <Table.Td ta="right" c="dimmed">
                                 {fam.avgCpl != null ? fam.avgCpl.toFixed(1) : "—"}
+                              </Table.Td>
+                              <Table.Td ta="right" c="dimmed">
+                                ~{peerBand.endgameAcpl}
                               </Table.Td>
                               <Table.Td ta="right" fw={600} c={fam.accuracy != null ? "cyan.3" : "dimmed"}>
                                 {fmtAccuracy(fam.accuracy)}
@@ -2436,33 +2844,42 @@ export default function AdvancedStatsPage() {
                           <Table.Th w={90}>Status</Table.Th>
                           <Table.Th ta="right" w={100}>Accuracy</Table.Th>
                           <Table.Th ta="right" w={90}>Moves</Table.Th>
-                          <Table.Th w={90}>Details</Table.Th>
+                          <Table.Th w={44} />
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
-                        {(insightsSummary?.strategyIndicators ?? []).map((row) => (
-                          <Table.Tr key={row.key}>
-                            <Table.Td fw={500}>{row.label}</Table.Td>
-                            <Table.Td>
-                              <Badge
-                                size="xs"
-                                color={row.moveCount > 0 ? "teal" : "gray"}
-                                variant="light"
+                        {(insightsSummary?.strategyIndicators ?? []).map((row) => {
+                          const rowKey = `strategy:${row.key}`;
+                          const isExpanded = !!expandedRows[rowKey];
+                          return (
+                            <Fragment key={row.key}>
+                              <Table.Tr
+                                onClick={() => toggleRow(rowKey)}
+                                style={{ cursor: "pointer" }}
                               >
-                                {row.moveCount > 0 ? "Proxy" : "—"}
-                              </Badge>
-                            </Table.Td>
-                            <Table.Td ta="right" fw={600} c={row.accuracy != null ? "cyan.3" : "dimmed"}>
-                              {fmtAccuracy(row.accuracy)}
-                            </Table.Td>
-                            <Table.Td ta="right" c="dimmed">
-                              {row.moveCount.toLocaleString()}
-                            </Table.Td>
-                            <Table.Td>
-                              <Accordion variant="default">
-                                <Accordion.Item value={row.key}>
-                                  <Accordion.Control aria-label={`Details for ${row.label}`} />
-                                  <Accordion.Panel>
+                                <Table.Td fw={500}>{row.label}</Table.Td>
+                                <Table.Td>
+                                  <Badge
+                                    size="xs"
+                                    color={row.moveCount > 0 ? "teal" : "gray"}
+                                    variant="light"
+                                  >
+                                    {row.moveCount > 0 ? "Proxy" : "—"}
+                                  </Badge>
+                                </Table.Td>
+                                <Table.Td ta="right" fw={600} c={row.accuracy != null ? "cyan.3" : "dimmed"}>
+                                  {fmtAccuracy(row.accuracy)}
+                                </Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  {row.moveCount.toLocaleString()}
+                                </Table.Td>
+                                <Table.Td ta="right" w={44}>
+                                  <ExpandChevron expanded={isExpanded} />
+                                </Table.Td>
+                              </Table.Tr>
+                              {isExpanded && (
+                                <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                                  <Table.Td colSpan={5} py="xs" px="md">
                                     <Stack gap={4}>
                                       <Text size="xs">{row.description}</Text>
                                       <Text size="xs" c="dimmed">
@@ -2470,12 +2887,12 @@ export default function AdvancedStatsPage() {
                                         indicator, not a human-style strategic judgment.
                                       </Text>
                                     </Stack>
-                                  </Accordion.Panel>
-                                </Accordion.Item>
-                              </Accordion>
-                            </Table.Td>
-                          </Table.Tr>
-                        ))}
+                                  </Table.Td>
+                                </Table.Tr>
+                              )}
+                            </Fragment>
+                          );
+                        })}
                       </Table.Tbody>
                     </Table>
                   </Paper>
@@ -2492,7 +2909,7 @@ export default function AdvancedStatsPage() {
                 <Stack gap="md">
                   <Alert icon={<IconInfoCircle size={16} />} color="teal" variant="light">
                     Heuristic brilliant candidates (
-                    <strong>Insights v{insightsSummary?.insightsRulesVersion ?? 3}</strong>): played
+                    <strong>Insights v{insightsSummary?.insightsRulesVersion ?? 4}</strong>): played
                     move matched engine #1 (`best_uci`) and is either a verified legal-capture
                     sacrifice (&gt;= 2 material points via SEE, protected pieces excluded, eval &gt;=
                     0.00, starting eval &lt;= +5.00) or an engine-best{" "}

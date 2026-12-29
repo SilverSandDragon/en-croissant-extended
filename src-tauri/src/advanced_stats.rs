@@ -4,8 +4,9 @@ use crate::advanced_stats_insights::{
     ComputedGameInsights, InsightsPlyInput, InsightsSummary, INSIGHTS_RULES_VERSION,
 };
 use crate::advanced_stats_metrics::{
-    aggregate_reviewed_games, build_ply_fens, AdvancedStatsSummary, DatabaseWdl, GameEvalRecord,
-    PlyEvalRecord, METRICS_RULES_VERSION, REVIEW_RULES_VERSION, SCORE_PERSPECTIVE,
+    aggregate_reviewed_games, build_ply_fens, classify_time_control, AdvancedStatsSummary,
+    DatabaseWdl, GameEvalRecord, PlyEvalRecord, METRICS_RULES_VERSION, REVIEW_RULES_VERSION,
+    SCORE_PERSPECTIVE,
 };
 use crate::advanced_stats_tactics::{
     aggregate_tactic_counts, analyze_game_tactics, TacticsPlyInput, TacticsSummary,
@@ -17,7 +18,7 @@ use crate::AppState;
 use rusqlite::{Connection, Result};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tauri::Emitter;
@@ -752,13 +753,28 @@ fn date_in_range(date: Option<&str>, start_date: Option<&str>, end_date: Option<
     true
 }
 
+fn time_control_matches(bucket: &str, filter: &str) -> bool {
+    filter.is_empty() || filter == "all" || bucket == filter
+}
+
 fn summarize_game_dates(
     game_dates: &[GameDateResult],
     start_date: Option<&str>,
     end_date: Option<&str>,
-) -> (DatabaseWdl, HashMap<i64, Option<String>>, Option<String>, Option<String>, u32) {
+    time_control_filter: &str,
+) -> (
+    DatabaseWdl,
+    HashMap<i64, Option<String>>,
+    HashMap<i64, &'static str>,
+    BTreeMap<String, u32>,
+    Option<String>,
+    Option<String>,
+    u32,
+) {
     let mut wdl = DatabaseWdl::default();
     let mut date_by_id = HashMap::with_capacity(game_dates.len());
+    let mut tc_by_id = HashMap::with_capacity(game_dates.len());
+    let mut tc_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut earliest: Option<String> = None;
     let mut latest: Option<String> = None;
     let total_database_games = game_dates.len() as u32;
@@ -772,8 +788,14 @@ fn summarize_game_dates(
                 latest = Some(day.to_string());
             }
         }
+        let tc_bucket = classify_time_control(&game.site, &game.time_control);
         date_by_id.insert(game.id, game.date.clone());
+        tc_by_id.insert(game.id, tc_bucket);
         if !date_in_range(game.date.as_deref(), start_date, end_date) {
+            continue;
+        }
+        *tc_counts.entry(tc_bucket.to_string()).or_insert(0) += 1;
+        if !time_control_matches(tc_bucket, time_control_filter) {
             continue;
         }
         wdl.total_games += 1;
@@ -785,7 +807,15 @@ fn summarize_game_dates(
         }
     }
 
-    (wdl, date_by_id, earliest, latest, total_database_games)
+    (
+        wdl,
+        date_by_id,
+        tc_by_id,
+        tc_counts,
+        earliest,
+        latest,
+        total_database_games,
+    )
 }
 
 fn empty_summary(
@@ -797,6 +827,8 @@ fn empty_summary(
     latest_game_date: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control_filter: String,
+    time_control_counts: BTreeMap<String, u32>,
     engine_path: Option<String>,
     depth: Option<u32>,
 ) -> AdvancedStatsSummary {
@@ -814,6 +846,10 @@ fn empty_summary(
         end_date,
         earliest_game_date,
         latest_game_date,
+        time_control_filter,
+        time_control_counts,
+        detected_player: None,
+        player_avg_elo: None,
         total_database_games,
         total_analyzed_games: 0,
         remaining_games: database_wdl.total_games,
@@ -851,9 +887,42 @@ pub fn build_summary_from_db(
     depth_filter: Option<u32>,
     start_date: Option<&str>,
     end_date: Option<&str>,
+    time_control_filter: &str,
 ) -> Result<AdvancedStatsSummary> {
-    let (database_wdl, date_by_id, earliest_game_date, latest_game_date, total_database_games) =
-        summarize_game_dates(game_dates, start_date, end_date);
+    let (
+        database_wdl,
+        date_by_id,
+        tc_by_id,
+        time_control_counts,
+        earliest_game_date,
+        latest_game_date,
+        total_database_games,
+    ) = summarize_game_dates(game_dates, start_date, end_date, time_control_filter);
+    let (detected_player, player_color_by_id) = detect_primary_player(game_dates);
+    let player_avg_elo = if detected_player.is_some() {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for g in game_dates {
+            let tc = tc_by_id.get(&g.id).copied().unwrap_or("unknown");
+            if !date_in_range(g.date.as_deref(), start_date, end_date)
+                || !time_control_matches(tc, time_control_filter)
+            {
+                continue;
+            }
+            let rating = match player_color_by_id.get(&g.id) {
+                Some(shakmaty::Color::White) => g.white_rating,
+                Some(shakmaty::Color::Black) => g.black_rating,
+                None => None,
+            };
+            if let Some(r) = rating.filter(|&r| r > 0) {
+                sum += r as u64;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| (sum as f64 / count as f64).round() as u32)
+    } else {
+        None
+    };
     let mut latest_all_by_game: HashMap<i64, LatestGameRow> = HashMap::new();
     let mut all_complete_game_ids: HashSet<i64> = HashSet::new();
 
@@ -955,13 +1024,15 @@ pub fn build_summary_from_db(
     }
     let failed_games = failed_game_ids.len() as u32;
 
-    // Filter reviewed games to the selected date window.
+    // Filter reviewed games to the selected date window and time control.
     let mut game_ids: Vec<i64> = latest_all_by_game
         .keys()
         .copied()
         .filter(|id| {
             let game_date = date_by_id.get(id).and_then(|d| d.as_deref());
+            let tc = tc_by_id.get(id).copied().unwrap_or("unknown");
             date_in_range(game_date, start_date, end_date)
+                && time_control_matches(tc, time_control_filter)
         })
         .collect();
     game_ids.sort_unstable();
@@ -1052,6 +1123,10 @@ pub fn build_summary_from_db(
         end_date: end_date.map(|s| s.to_string()),
         earliest_game_date,
         latest_game_date,
+        time_control_filter: time_control_filter.to_string(),
+        time_control_counts,
+        detected_player,
+        player_avg_elo,
         total_database_games,
         total_analyzed_games,
         database_wdl,
@@ -1292,8 +1367,10 @@ pub fn build_tactics_summary_from_db(
     depth_filter: Option<u32>,
     start_date: Option<&str>,
     end_date: Option<&str>,
+    time_control_filter: &str,
 ) -> Result<TacticsSummary> {
-    let (_, date_by_id, _, _, _) = summarize_game_dates(game_dates, start_date, end_date);
+    let (_, date_by_id, tc_by_id, _, _, _, _) =
+        summarize_game_dates(game_dates, start_date, end_date, time_control_filter);
     let latest = collect_latest_reviewed_games(
         connection,
         source_database,
@@ -1326,7 +1403,10 @@ pub fn build_tactics_summary_from_db(
         if done_keys.contains(&key) {
             matching_analyzed += 1;
             let game_date = date_by_id.get(&info.game_id).and_then(|d| d.as_deref());
-            if date_in_range(game_date, start_date, end_date) {
+            let tc = tc_by_id.get(&info.game_id).copied().unwrap_or("unknown");
+            if date_in_range(game_date, start_date, end_date)
+                && time_control_matches(tc, time_control_filter)
+            {
                 selected_keys.insert(key);
             }
         }
@@ -1416,10 +1496,12 @@ pub async fn get_tactics_summary(
     depth: Option<u32>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> std::result::Result<TacticsSummary, String> {
     let start = start_date.filter(|s| !s.is_empty());
     let end = end_date.filter(|s| !s.is_empty());
+    let tc = time_control.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
     if !stats_file.exists() {
         return Ok(empty_tactics_summary(source_database, stats_path, start, end));
@@ -1436,6 +1518,7 @@ pub async fn get_tactics_summary(
         depth,
         start.as_deref(),
         end.as_deref(),
+        &tc,
     )
     .map_err(|e| e.to_string())
 }
@@ -1449,10 +1532,12 @@ pub async fn compute_tactics_stats(
     depth: Option<u32>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> std::result::Result<TacticsSummary, String> {
     let start = start_date.filter(|s| !s.is_empty());
     let end = end_date.filter(|s| !s.is_empty());
+    let tc = time_control.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
     if !stats_file.exists() {
         return Ok(empty_tactics_summary(source_database, stats_path, start, end));
@@ -1464,6 +1549,7 @@ pub async fn compute_tactics_stats(
     let engine_clone = engine_path.clone();
     let start_clone = start.clone();
     let end_clone = end.clone();
+    let tc_clone = tc.clone();
     tokio::task::spawn_blocking(move || {
         let mut connection = open_stats_database(&stats_file).map_err(|e| e.to_string())?;
         compute_missing_tactics_in_db(
@@ -1482,6 +1568,7 @@ pub async fn compute_tactics_stats(
             depth,
             start_clone.as_deref(),
             end_clone.as_deref(),
+            &tc_clone,
         )
         .map_err(|e| e.to_string())
     })
@@ -1694,10 +1781,12 @@ pub fn build_insights_summary_from_db(
     depth_filter: Option<u32>,
     start_date: Option<&str>,
     end_date: Option<&str>,
+    time_control_filter: &str,
     structure_filter: &str,
     sacrifice_filter: &str,
 ) -> Result<InsightsSummary> {
-    let (_, date_by_id, _, _, _) = summarize_game_dates(game_dates, start_date, end_date);
+    let (_, date_by_id, tc_by_id, _, _, _, _) =
+        summarize_game_dates(game_dates, start_date, end_date, time_control_filter);
     let (detected_player, player_color_by_id) = detect_primary_player(game_dates);
     let latest = collect_latest_reviewed_games(
         connection,
@@ -1742,7 +1831,10 @@ pub fn build_insights_summary_from_db(
         if let Some(ins) = cached_by_key.get(&key) {
             analyzed_games += 1;
             let game_date = date_by_id.get(&info.game_id).and_then(|d| d.as_deref());
-            if date_in_range(game_date, start_date, end_date) {
+            let tc = tc_by_id.get(&info.game_id).copied().unwrap_or("unknown");
+            if date_in_range(game_date, start_date, end_date)
+                && time_control_matches(tc, time_control_filter)
+            {
                 selected_keys.insert(key);
                 filtered_games.push((info.game_id, ins.clone()));
             }
@@ -1823,12 +1915,14 @@ pub async fn get_insights_summary(
     depth: Option<u32>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control: Option<String>,
     structure_filter: Option<String>,
     sacrifice_filter: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> std::result::Result<InsightsSummary, String> {
     let start = start_date.filter(|s| !s.is_empty());
     let end = end_date.filter(|s| !s.is_empty());
+    let tc = time_control.unwrap_or_else(|| "all".to_string());
     let sf = structure_filter.unwrap_or_else(|| "all".to_string());
     let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
@@ -1861,6 +1955,7 @@ pub async fn get_insights_summary(
         depth,
         start.as_deref(),
         end.as_deref(),
+        &tc,
         &sf,
         &brf,
     )
@@ -1876,12 +1971,14 @@ pub async fn compute_insights_stats(
     depth: Option<u32>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control: Option<String>,
     structure_filter: Option<String>,
     sacrifice_filter: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> std::result::Result<InsightsSummary, String> {
     let start = start_date.filter(|s| !s.is_empty());
     let end = end_date.filter(|s| !s.is_empty());
+    let tc = time_control.unwrap_or_else(|| "all".to_string());
     let sf = structure_filter.unwrap_or_else(|| "all".to_string());
     let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
@@ -1909,6 +2006,7 @@ pub async fn compute_insights_stats(
     let engine_clone = engine_path.clone();
     let start_clone = start.clone();
     let end_clone = end.clone();
+    let tc_clone = tc.clone();
     let sf_clone = sf.clone();
     let brf_clone = brf.clone();
     tokio::task::spawn_blocking(move || {
@@ -1929,6 +2027,7 @@ pub async fn compute_insights_stats(
             depth,
             start_clone.as_deref(),
             end_clone.as_deref(),
+            &tc_clone,
             &sf_clone,
             &brf_clone,
         )
@@ -1947,17 +2046,19 @@ pub async fn get_advanced_stats_summary(
     depth: Option<u32>,
     start_date: Option<String>,
     end_date: Option<String>,
+    time_control: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> std::result::Result<AdvancedStatsSummary, String> {
     let start = start_date.filter(|s| !s.is_empty());
     let end = end_date.filter(|s| !s.is_empty());
+    let tc = time_control.unwrap_or_else(|| "all".to_string());
     let game_dates =
         get_database_game_dates(&state, Path::new(&source_database)).map_err(|e| e.to_string())?;
 
     let stats_file = PathBuf::from(&stats_path);
     if !stats_file.exists() {
-        let (database_wdl, _, earliest, latest, total_database_games) =
-            summarize_game_dates(&game_dates, start.as_deref(), end.as_deref());
+        let (database_wdl, _, _, time_control_counts, earliest, latest, total_database_games) =
+            summarize_game_dates(&game_dates, start.as_deref(), end.as_deref(), &tc);
         return Ok(empty_summary(
             source_database,
             stats_path,
@@ -1967,6 +2068,8 @@ pub async fn get_advanced_stats_summary(
             latest,
             start,
             end,
+            tc,
+            time_control_counts,
             engine_path,
             depth.or(Some(DEFAULT_REVIEW_DEPTH)),
         ));
@@ -1982,6 +2085,7 @@ pub async fn get_advanced_stats_summary(
         depth,
         start.as_deref(),
         end.as_deref(),
+        &tc,
     )
     .map_err(|e| e.to_string())
 }
@@ -2170,6 +2274,10 @@ mod tests {
                 date: Some("2026-12-20".into()),
                 white: "Alice".into(),
                 black: "Bob".into(),
+                time_control: "180+0".into(),
+                site: "Chess.com".into(),
+                white_rating: Some(1500),
+                black_rating: Some(1480),
             },
             GameDateResult {
                 id: 2,
@@ -2177,6 +2285,10 @@ mod tests {
                 date: Some("2026-08-01".into()),
                 white: "Bob".into(),
                 black: "Alice".into(),
+                time_control: "600+0".into(),
+                site: "Chess.com".into(),
+                white_rating: Some(1520),
+                black_rating: Some(1540),
             },
         ];
         let before = build_summary_from_db(
@@ -2188,6 +2300,7 @@ mod tests {
             Some(10),
             None,
             None,
+            "all",
         )
         .unwrap();
         assert_eq!(before.analyzed_games, 0);
@@ -2265,6 +2378,7 @@ mod tests {
             Some(10),
             None,
             None,
+            "all",
         )
         .unwrap();
         assert_eq!(after.analyzed_games, 1);
@@ -2289,6 +2403,7 @@ mod tests {
             Some(10),
             Some("2026-07-01"),
             Some("2026-09-01"),
+            "all",
         )
         .unwrap();
         assert_eq!(filtered.total_database_games, 2);
@@ -2352,6 +2467,10 @@ mod tests {
             date: Some("2026-12-20".into()),
             white: "Alice".into(),
             black: "Bob".into(),
+            time_control: "180+0".into(),
+            site: "Chess.com".into(),
+            white_rating: Some(1500),
+            black_rating: Some(1500),
         }];
         let before = build_tactics_summary_from_db(
             &conn,
@@ -2362,6 +2481,7 @@ mod tests {
             Some(10),
             None,
             None,
+            "all",
         )
         .unwrap();
         assert_eq!(before.analyzed_games, 0);
@@ -2385,6 +2505,7 @@ mod tests {
             Some(10),
             None,
             None,
+            "all",
         )
         .unwrap();
         assert_eq!(after.analyzed_games, 1);

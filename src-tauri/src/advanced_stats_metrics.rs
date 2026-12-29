@@ -317,6 +317,53 @@ pub struct DatabaseWdl {
     pub unknown_results: u32,
 }
 
+/// Classify a game's time control using the standard 40-move formula
+/// (`initial_seconds + increment_seconds * 40`), matching `src/utils/timeControl.ts`.
+/// - Daily/correspondence: `1/...` or `-`
+/// - Chess.com (`site` contains `chess.com`): Bullet `< 180s`, Blitz `180..=500s`, Rapid `> 500s`
+///   (matches Chess.com's Sept 2020 change making `10+0` Rapid and keeping `3+0`/`5+0`/`5+5` Blitz)
+/// - Lichess / other: Bullet `< 180s` (incl. UltraBullet), Blitz `< 480s`, Rapid `< 1500s`, Classical `>= 1500s`
+pub fn classify_time_control(site: &str, time_control: &str) -> &'static str {
+    let tc = time_control.trim();
+    if tc.is_empty() || tc == "?" {
+        return "unknown";
+    }
+    if tc.starts_with("1/") || tc == "-" {
+        return "daily";
+    }
+    // Strip any multi-stage suffix after ':' (rare FIDE/OTB controls).
+    let primary = tc.split(':').next().unwrap_or(tc);
+    let mut parts = primary.split('+');
+    let Some(initial_str) = parts.next() else {
+        return "unknown";
+    };
+    let Ok(initial) = initial_str.trim().parse::<u64>() else {
+        return "unknown";
+    };
+    let increment = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let total = initial.saturating_add(increment.saturating_mul(40));
+    if site.to_lowercase().contains("chess.com") {
+        if total < 180 {
+            "bullet"
+        } else if total <= 500 {
+            "blitz"
+        } else {
+            "rapid"
+        }
+    } else if total < 180 {
+        "bullet"
+    } else if total < 480 {
+        "blitz"
+    } else if total < 1500 {
+        "rapid"
+    } else {
+        "classical"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AdvancedStatsSummary {
@@ -332,6 +379,10 @@ pub struct AdvancedStatsSummary {
     pub end_date: Option<String>,
     pub earliest_game_date: Option<String>,
     pub latest_game_date: Option<String>,
+    pub time_control_filter: String,
+    pub time_control_counts: BTreeMap<String, u32>,
+    pub detected_player: Option<String>,
+    pub player_avg_elo: Option<u32>,
     pub total_database_games: u32,
     pub total_analyzed_games: u32,
     pub database_wdl: DatabaseWdl,
@@ -935,5 +986,35 @@ mod tests {
         let expected_hm = harmonic_mean(&[blunder_acc, 100.0, 100.0]).unwrap();
         let actual = agg.daily_trend[1].combined_accuracy.unwrap();
         assert!((actual - expected_hm).abs() < 1e-6, "expected {expected_hm}, got {actual}");
+    }
+
+    #[test]
+    fn classify_time_control_matches_chesscom_and_lichess_rules() {
+        // Chess.com: < 180 bullet, <= 500 blitz, > 500 rapid (10+0 is rapid since Sept 2020)
+        assert_eq!(classify_time_control("Chess.com", "60"), "bullet");
+        assert_eq!(classify_time_control("Chess.com", "60+1"), "bullet");
+        assert_eq!(classify_time_control("Chess.com", "120+1"), "bullet");
+        assert_eq!(classify_time_control("Chess.com", "180"), "blitz");
+        assert_eq!(classify_time_control("Chess.com", "180+2"), "blitz");
+        assert_eq!(classify_time_control("Chess.com", "300"), "blitz");
+        assert_eq!(classify_time_control("Chess.com", "300+5"), "blitz");
+        assert_eq!(classify_time_control("Chess.com", "600"), "rapid");
+        assert_eq!(classify_time_control("Chess.com", "900+10"), "rapid");
+        assert_eq!(classify_time_control("Chess.com", "1800"), "rapid");
+        assert_eq!(classify_time_control("Chess.com", "1/259200"), "daily");
+
+        // Lichess: < 180 bullet, < 480 blitz, < 1500 rapid, >= 1500 classical
+        assert_eq!(classify_time_control("https://lichess.org/abc", "29+0"), "bullet");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "120+1"), "bullet");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "180+0"), "blitz");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "300+3"), "blitz");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "300+5"), "rapid");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "600+0"), "rapid");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "1800+0"), "classical");
+        assert_eq!(classify_time_control("https://lichess.org/abc", "-"), "daily");
+
+        // Edge cases
+        assert_eq!(classify_time_control("", ""), "unknown");
+        assert_eq!(classify_time_control("", "?"), "unknown");
     }
 }

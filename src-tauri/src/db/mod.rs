@@ -440,6 +440,10 @@ pub struct GameDateResult {
     pub date: Option<String>,
     pub white: String,
     pub black: String,
+    pub time_control: String,
+    pub site: String,
+    pub white_rating: Option<i32>,
+    pub black_rating: Option<i32>,
 }
 
 pub fn get_database_game_dates(
@@ -450,7 +454,9 @@ pub fn get_database_game_dates(
     let db = db_pool.get()?;
     let mut stmt = db.prepare(
         "SELECT id::BIGINT, COALESCE(result, ''), strftime(utc_timestamp, '%Y-%m-%d'),
-                COALESCE(white, ''), COALESCE(black, '')
+                COALESCE(white, ''), COALESCE(black, ''),
+                COALESCE(time_control, ''), COALESCE(site, ''),
+                white_rating, black_rating
          FROM games
          ORDER BY id ASC",
     )?;
@@ -461,6 +467,10 @@ pub fn get_database_game_dates(
             date: row.get(2)?,
             white: row.get(3)?,
             black: row.get(4)?,
+            time_control: row.get(5)?,
+            site: row.get(6)?,
+            white_rating: row.get(7)?,
+            black_rating: row.get(8)?,
         })
     })?;
     let mut out = Vec::new();
