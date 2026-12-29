@@ -889,8 +889,19 @@ function LivePhaseRow({
         <Table.Td ta="center">
           <GradeBadge grade={gradeFromAcpl(split.combined.avgCpl, peerAcpl)} />
         </Table.Td>
-        <Table.Td ta="right" c={split.combined.accuracy != null ? "cyan.3" : "dimmed"} fw={600}>
+        <Table.Td
+          ta="right"
+          c={split.combined.accuracy != null ? "cyan.3" : "dimmed"}
+          fw={600}
+          style={{ whiteSpace: "nowrap" }}
+        >
           {fmtAccuracy(split.combined.accuracy)}
+          {split.combined.avgCpl != null && (
+            <Text span size="xs" c="dimmed" fw={400}>
+              {" "}
+              · {split.combined.avgCpl.toFixed(1)} ACPL
+            </Text>
+          )}
         </Table.Td>
         <Table.Td ta="right" c="dimmed">
           ~{peerAcpl} ACPL
@@ -2507,7 +2518,7 @@ export default function AdvancedStatsPage() {
                           <Table.Tr>
                             <Table.Th>Stat</Table.Th>
                             <Table.Th ta="center" w={72}>Grade</Table.Th>
-                            <Table.Th ta="right" w={110}>You</Table.Th>
+                            <Table.Th ta="right" w={180}>You</Table.Th>
                             <Table.Th ta="right" w={110}>Peers</Table.Th>
                             <Table.Th w={44} />
                           </Table.Tr>
@@ -2597,12 +2608,13 @@ export default function AdvancedStatsPage() {
                   </Stack>
 
                   <Stack gap="xs">
-                    <Group justify="space-between" align="baseline">
+                    <Group justify="space-between" align="baseline" wrap="wrap" gap="xs">
                       <Title order={4}>Performance by Opening</Title>
                       <Text size="xs" c="dimmed">
                         {insightsSummary?.detectedPlayer
                           ? `As ${insightsSummary.detectedPlayer} (both colors)`
-                          : "White perspective (mixed database)"}
+                          : "White perspective (mixed database)"}{" "}
+                        · Grades vs ~{peerTargetAccuracy}% overall peer accuracy (3+ games)
                       </Text>
                     </Group>
                     <Paper withBorder>
@@ -2620,7 +2632,6 @@ export default function AdvancedStatsPage() {
                             <Table.Th ta="center" w={68}>Grade</Table.Th>
                             <Table.Th ta="right">Avg Book</Table.Th>
                             <Table.Th ta="right">Accuracy</Table.Th>
-                            <Table.Th ta="right">Peers</Table.Th>
                           </Table.Tr>
                         </Table.Thead>
                         <Table.Tbody>
@@ -2638,10 +2649,19 @@ export default function AdvancedStatsPage() {
                                 <Table.Td ta="right" c="dimmed">
                                   {row.scorePct.toFixed(1)}%
                                 </Table.Td>
-                                <Table.Td ta="center">
-                                  <GradeBadge
-                                    grade={gradeFromAccuracy(row.accuracy, peerTargetAccuracy)}
-                                  />
+                                <Table.Td
+                                  ta="center"
+                                  title={row.games < 3 ? "Need 3+ games for grade" : undefined}
+                                >
+                                  {row.games >= 3 ? (
+                                    <GradeBadge
+                                      grade={gradeFromAccuracy(row.accuracy, peerTargetAccuracy)}
+                                    />
+                                  ) : (
+                                    <Text size="xs" c="dimmed">
+                                      —
+                                    </Text>
+                                  )}
                                 </Table.Td>
                                 <Table.Td ta="right" c="dimmed">
                                   {row.avgBookMoves.toFixed(1)}
@@ -2649,14 +2669,11 @@ export default function AdvancedStatsPage() {
                                 <Table.Td ta="right" fw={600} c="cyan.3">
                                   {fmtAccuracy(row.accuracy)}
                                 </Table.Td>
-                                <Table.Td ta="right" c="dimmed">
-                                  ~{peerTargetAccuracy}%
-                                </Table.Td>
                               </Table.Tr>
                             ))
                           ) : (
                             <Table.Tr>
-                              <Table.Td colSpan={8} ta="center" c="dimmed">
+                              <Table.Td colSpan={7} ta="center" c="dimmed">
                                 Click Calculate insights to populate opening-family stats.
                               </Table.Td>
                             </Table.Tr>
