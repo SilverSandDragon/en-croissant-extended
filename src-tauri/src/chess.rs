@@ -634,6 +634,7 @@ async fn run_analysis(
     }
 
     let mut novelty_found = false;
+    let mut still_in_book = true;
 
     for (i, (_, moves, is_sacrifice)) in fens.iter().enumerate() {
         update_progress(
@@ -723,8 +724,13 @@ async fn run_analysis(
             )
             .await?;
             // The root is a position, not a played move. Every later entry is
-            // the position reached by the move at that ply.
-            analysis.book_move = i > 0 && position_in_reference;
+            // the position reached by the move at that ply. Book moves must be
+            // a contiguous prefix from move 1 so a late-game transposition that
+            // happens to exist in the reference DB is never marked as book.
+            if i > 0 && !position_in_reference {
+                still_in_book = false;
+            }
+            analysis.book_move = i > 0 && still_in_book && position_in_reference;
             if options.annotate_novelties && !novelty_found {
                 analysis.novelty = !position_in_reference;
                 if analysis.novelty {
