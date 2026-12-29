@@ -262,10 +262,11 @@ const TACTIC_DISPLAY_ORDER: TacticalMotif[] = [
 type OpeningPerformanceRow = {
   family: string;
   games: number;
-  whiteWins: number;
+  wins: number;
   draws: number;
-  blackWins: number;
-  whiteScorePct: number;
+  losses: number;
+  winPct: number;
+  scorePct: number;
   accuracy: number | null;
   avgBookMoves: number;
   avgOpeningMistakes: number;
@@ -352,6 +353,7 @@ type InsightsSummary = {
   totalReviewedGames: number;
   pendingGames: number;
   filteredGames: number;
+  detectedPlayer: string | null;
   avgBookMoves: number | null;
   avgOpeningMistakes: number | null;
   openingAccuracy: number | null;
@@ -2098,14 +2100,26 @@ export default function AdvancedStatsPage() {
                   </Stack>
 
                   <Stack gap="xs">
-                    <Title order={4}>Performance by Opening</Title>
+                    <Group justify="space-between" align="baseline">
+                      <Title order={4}>Performance by Opening</Title>
+                      <Text size="xs" c="dimmed">
+                        {insightsSummary?.detectedPlayer
+                          ? `As ${insightsSummary.detectedPlayer} (both colors)`
+                          : "White perspective (mixed database)"}
+                      </Text>
+                    </Group>
                     <Paper withBorder>
                       <Table highlightOnHover>
                         <Table.Thead>
                           <Table.Tr>
                             <Table.Th>Opening</Table.Th>
                             <Table.Th ta="right">Games</Table.Th>
-                            <Table.Th ta="right">White Score %</Table.Th>
+                            <Table.Th ta="right">
+                              {insightsSummary?.detectedPlayer ? "Win %" : "White Win %"}
+                            </Table.Th>
+                            <Table.Th ta="right">
+                              {insightsSummary?.detectedPlayer ? "Score %" : "White Score %"}
+                            </Table.Th>
                             <Table.Th ta="right">Avg Book</Table.Th>
                             <Table.Th ta="right">Accuracy</Table.Th>
                           </Table.Tr>
@@ -2113,10 +2127,18 @@ export default function AdvancedStatsPage() {
                         <Table.Tbody>
                           {insightsSummary && insightsSummary.openingsByFamily.length > 0 ? (
                             insightsSummary.openingsByFamily.map((row) => (
-                              <Table.Tr key={row.family}>
+                              <Table.Tr
+                                key={row.family}
+                                title={`${row.wins}W · ${row.draws}D · ${row.losses}L`}
+                              >
                                 <Table.Td fw={500}>{row.family}</Table.Td>
                                 <Table.Td ta="right">{row.games.toLocaleString()}</Table.Td>
-                                <Table.Td ta="right">{row.whiteScorePct.toFixed(1)}%</Table.Td>
+                                <Table.Td ta="right" fw={600}>
+                                  {row.winPct.toFixed(1)}%
+                                </Table.Td>
+                                <Table.Td ta="right" c="dimmed">
+                                  {row.scorePct.toFixed(1)}%
+                                </Table.Td>
                                 <Table.Td ta="right" c="dimmed">
                                   {row.avgBookMoves.toFixed(1)}
                                 </Table.Td>
@@ -2127,7 +2149,7 @@ export default function AdvancedStatsPage() {
                             ))
                           ) : (
                             <Table.Tr>
-                              <Table.Td colSpan={5} ta="center" c="dimmed">
+                              <Table.Td colSpan={6} ta="center" c="dimmed">
                                 Click Calculate insights to populate opening-family stats.
                               </Table.Td>
                             </Table.Tr>

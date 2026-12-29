@@ -15,7 +15,7 @@ use crate::opening::lookup_opening_by_fen;
 use serde::{Deserialize, Serialize};
 use shakmaty::{uci::UciMove, Chess, Color, Move, Position, Role};
 use specta::Type;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Bumped whenever Stage 5 definitions or thresholds change.
 /// v2: uses legal-capture Static Exchange Evaluation (SEE) with king value 100
@@ -145,10 +145,11 @@ pub struct BrilliantCandidateRecord {
 pub struct OpeningPerformanceRow {
     pub family: String,
     pub games: u32,
-    pub white_wins: u32,
+    pub wins: u32,
     pub draws: u32,
-    pub black_wins: u32,
-    pub white_score_pct: f64,
+    pub losses: u32,
+    pub win_pct: f64,
+    pub score_pct: f64,
     pub accuracy: Option<f64>,
     pub avg_book_moves: f64,
     pub avg_opening_mistakes: f64,
@@ -218,6 +219,7 @@ pub struct InsightsSummary {
     pub pending_games: u32,
     pub filtered_games: u32,
     // Openings
+    pub detected_player: Option<String>,
     pub avg_book_moves: Option<f64>,
     pub avg_opening_mistakes: Option<f64>,
     pub opening_accuracy: Option<f64>,
@@ -691,6 +693,8 @@ pub fn aggregate_insights(
     end_date: Option<String>,
     analyzed_games: u32,
     total_reviewed_games: u32,
+    detected_player: Option<String>,
+    player_color_by_id: &HashMap<i64, Color>,
 ) -> InsightsSummary {
     let mut book_moves_sum = 0.0;
     let mut opening_mistakes_sum = 0u64;
@@ -699,9 +703,9 @@ pub fn aggregate_insights(
     #[derive(Default)]
     struct OpFamAcc {
         games: u32,
-        white_wins: u32,
+        wins: u32,
         draws: u32,
-        black_wins: u32,
+        losses: u32,
         book_plies_sum: u64,
         mistakes_sum: u64,
         acc: HarmonicAcc,
@@ -730,7 +734,7 @@ pub fn aggregate_insights(
     let mut structure_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut strat_acc = StrategyGameBuckets::default();
 
-    for (_, g) in games {
+    for (gid, g) in games {
         book_moves_sum += g.book_plies as f64 / 2.0;
         opening_mistakes_sum += g.opening_mistakes as u64;
         total_opening_acc.merge(&g.opening_acc);
@@ -738,10 +742,11 @@ pub fn aggregate_insights(
         if let Some(ref fam) = g.opening_family {
             let entry = op_families.entry(fam.clone()).or_default();
             entry.games += 1;
-            match g.result.as_str() {
-                "1-0" => entry.white_wins += 1,
-                "1/2-1/2" => entry.draws += 1,
-                "0-1" => entry.black_wins += 1,
+            let perspective = player_color_by_id.get(gid).copied().unwrap_or(Color::White);
+            match (g.result.as_str(), perspective) {
+                ("1-0", Color::White) | ("0-1", Color::Black) => entry.wins += 1,
+                ("1/2-1/2", _) => entry.draws += 1,
+                ("0-1", Color::White) | ("1-0", Color::Black) => entry.losses += 1,
                 _ => {}
             }
             entry.book_plies_sum += g.book_plies as u64;
@@ -814,19 +819,25 @@ pub fn aggregate_insights(
     let mut openings_by_family: Vec<OpeningPerformanceRow> = op_families
         .into_iter()
         .map(|(family, acc)| {
-            let decisive = acc.white_wins + acc.draws + acc.black_wins;
-            let white_score_pct = if decisive > 0 {
-                ((acc.white_wins as f64 + 0.5 * acc.draws as f64) / decisive as f64) * 100.0
+            let decisive = acc.wins + acc.draws + acc.losses;
+            let win_pct = if decisive > 0 {
+                (acc.wins as f64 / decisive as f64) * 100.0
+            } else {
+                0.0
+            };
+            let score_pct = if decisive > 0 {
+                ((acc.wins as f64 + 0.5 * acc.draws as f64) / decisive as f64) * 100.0
             } else {
                 0.0
             };
             OpeningPerformanceRow {
                 family,
                 games: acc.games,
-                white_wins: acc.white_wins,
+                wins: acc.wins,
                 draws: acc.draws,
-                black_wins: acc.black_wins,
-                white_score_pct,
+                losses: acc.losses,
+                win_pct,
+                score_pct,
                 accuracy: acc.acc.accuracy(),
                 avg_book_moves: (acc.book_plies_sum as f64 / 2.0) / acc.games.max(1) as f64,
                 avg_opening_mistakes: acc.mistakes_sum as f64 / acc.games.max(1) as f64,
@@ -951,6 +962,7 @@ pub fn aggregate_insights(
         total_reviewed_games,
         pending_games: total_reviewed_games.saturating_sub(analyzed_games),
         filtered_games: n,
+        detected_player,
         avg_book_moves,
         avg_opening_mistakes,
         opening_accuracy: total_opening_acc.accuracy(),
@@ -1170,6 +1182,7 @@ mod tests {
                 game_date: None,
             },
         ];
+        let empty_colors = HashMap::new();
         let summary = aggregate_insights(
             &[],
             items,
@@ -1181,12 +1194,62 @@ mod tests {
             None,
             0,
             0,
+            None,
+            &empty_colors,
         );
         assert_eq!(summary.brilliant_count, 2);
         assert_eq!(summary.brilliant_type_counts.get("Queen sacrifice"), Some(&1));
         assert_eq!(summary.brilliant_type_counts.get("Underpromotion"), Some(&1));
         assert_eq!(summary.brilliant_moves.len(), 1);
         assert_eq!(summary.brilliant_moves[0].sacrifice_type, "Underpromotion");
+    }
+
+    #[test]
+    fn openings_win_pct_counts_player_wins_as_both_colors() {
+        let make_game = |result: &str| ComputedGameInsights {
+            result: result.into(),
+            book_plies: 4,
+            eco: Some("B20".into()),
+            opening_name: Some("Sicilian Defense".into()),
+            opening_family: Some("Sicilian Defense".into()),
+            opening_mistakes: 0,
+            opening_acc: HarmonicAcc::default(),
+            endgame_family: None,
+            endgame_start_white_cp: None,
+            endgame_acc: HarmonicAcc::default(),
+            structure_type: "open".into(),
+            strategy: StrategyGameBuckets::default(),
+        };
+        let games = vec![
+            (1, make_game("1-0")),     // player is White -> win
+            (2, make_game("0-1")),     // player is Black -> win
+            (3, make_game("1/2-1/2")), // player is Black -> draw
+            (4, make_game("1-0")),     // player is Black -> loss
+        ];
+        let mut colors = HashMap::new();
+        colors.insert(1, Color::White);
+        colors.insert(2, Color::Black);
+        colors.insert(3, Color::Black);
+        colors.insert(4, Color::Black);
+        let summary = aggregate_insights(
+            &games,
+            Vec::new(),
+            "all",
+            "all",
+            "db".into(),
+            "stats".into(),
+            None,
+            None,
+            4,
+            4,
+            Some("SilverMaxime".into()),
+            &colors,
+        );
+        assert_eq!(summary.detected_player.as_deref(), Some("SilverMaxime"));
+        let row = &summary.openings_by_family[0];
+        assert_eq!((row.wins, row.draws, row.losses), (2, 1, 1));
+        assert!((row.win_pct - 50.0).abs() < 1e-6);
+        assert!((row.score_pct - 62.5).abs() < 1e-6);
     }
 
     #[test]

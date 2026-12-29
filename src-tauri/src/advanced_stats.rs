@@ -1636,6 +1636,55 @@ pub fn compute_missing_insights_in_db(
     Ok(computed_games)
 }
 
+/// Detect the primary player in a personal database (appearing in >= 60% of games,
+/// case-insensitive) and map each game ID to the color that player had.
+fn detect_primary_player(
+    game_dates: &[GameDateResult],
+) -> (Option<String>, HashMap<i64, shakmaty::Color>) {
+    if game_dates.is_empty() {
+        return (None, HashMap::new());
+    }
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    for g in game_dates {
+        let w = g.white.trim();
+        let b = g.black.trim();
+        let w_key = w.to_lowercase();
+        let b_key = b.to_lowercase();
+        if !w_key.is_empty() {
+            let entry = counts
+                .entry(w_key.clone())
+                .or_insert_with(|| (0, w.to_string()));
+            entry.0 += 1;
+        }
+        if !b_key.is_empty() && b_key != w_key {
+            let entry = counts
+                .entry(b_key)
+                .or_insert_with(|| (0, b.to_string()));
+            entry.0 += 1;
+        }
+    }
+    let Some((best_key, (best_count, display_name))) = counts
+        .into_iter()
+        .max_by_key(|(_, (count, _))| *count)
+    else {
+        return (None, HashMap::new());
+    };
+    if best_count * 5 < game_dates.len() * 3 {
+        return (None, HashMap::new());
+    }
+    let mut colors = HashMap::with_capacity(best_count);
+    for g in game_dates {
+        let w_match = g.white.trim().eq_ignore_ascii_case(&best_key);
+        let b_match = g.black.trim().eq_ignore_ascii_case(&best_key);
+        if w_match && !b_match {
+            colors.insert(g.id, shakmaty::Color::White);
+        } else if b_match && !w_match {
+            colors.insert(g.id, shakmaty::Color::Black);
+        }
+    }
+    (Some(display_name), colors)
+}
+
 pub fn build_insights_summary_from_db(
     connection: &Connection,
     source_database: &str,
@@ -1649,6 +1698,7 @@ pub fn build_insights_summary_from_db(
     sacrifice_filter: &str,
 ) -> Result<InsightsSummary> {
     let (_, date_by_id, _, _, _) = summarize_game_dates(game_dates, start_date, end_date);
+    let (detected_player, player_color_by_id) = detect_primary_player(game_dates);
     let latest = collect_latest_reviewed_games(
         connection,
         source_database,
@@ -1759,6 +1809,8 @@ pub fn build_insights_summary_from_db(
         end_date.map(|s| s.to_string()),
         analyzed_games,
         total_reviewed_games,
+        detected_player,
+        &player_color_by_id,
     ))
 }
 
@@ -1781,6 +1833,7 @@ pub async fn get_insights_summary(
     let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
     if !stats_file.exists() {
+        let empty_colors = HashMap::new();
         return Ok(aggregate_insights(
             &[],
             Vec::new(),
@@ -1792,6 +1845,8 @@ pub async fn get_insights_summary(
             end,
             0,
             0,
+            None,
+            &empty_colors,
         ));
     }
     let game_dates =
@@ -1831,6 +1886,7 @@ pub async fn compute_insights_stats(
     let brf = sacrifice_filter.unwrap_or_else(|| "all".to_string());
     let stats_file = PathBuf::from(&stats_path);
     if !stats_file.exists() {
+        let empty_colors = HashMap::new();
         return Ok(aggregate_insights(
             &[],
             Vec::new(),
@@ -1842,6 +1898,8 @@ pub async fn compute_insights_stats(
             end,
             0,
             0,
+            None,
+            &empty_colors,
         ));
     }
     let game_dates =
@@ -2110,11 +2168,15 @@ mod tests {
                 id: 1,
                 result: "1-0".into(),
                 date: Some("2026-12-20".into()),
+                white: "Alice".into(),
+                black: "Bob".into(),
             },
             GameDateResult {
                 id: 2,
                 result: "0-1".into(),
                 date: Some("2026-08-01".into()),
+                white: "Bob".into(),
+                black: "Alice".into(),
             },
         ];
         let before = build_summary_from_db(
@@ -2288,6 +2350,8 @@ mod tests {
             id: 1,
             result: "0-1".into(),
             date: Some("2026-12-20".into()),
+            white: "Alice".into(),
+            black: "Bob".into(),
         }];
         let before = build_tactics_summary_from_db(
             &conn,

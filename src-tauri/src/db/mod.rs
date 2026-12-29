@@ -438,6 +438,8 @@ pub struct GameDateResult {
     pub id: i64,
     pub result: String,
     pub date: Option<String>,
+    pub white: String,
+    pub black: String,
 }
 
 pub fn get_database_game_dates(
@@ -447,7 +449,8 @@ pub fn get_database_game_dates(
     let db_pool = get_duckdb_pool(state, path)?;
     let db = db_pool.get()?;
     let mut stmt = db.prepare(
-        "SELECT id::BIGINT, COALESCE(result, ''), strftime(utc_timestamp, '%Y-%m-%d')
+        "SELECT id::BIGINT, COALESCE(result, ''), strftime(utc_timestamp, '%Y-%m-%d'),
+                COALESCE(white, ''), COALESCE(black, '')
          FROM games
          ORDER BY id ASC",
     )?;
@@ -456,6 +459,8 @@ pub fn get_database_game_dates(
             id: row.get(0)?,
             result: row.get(1)?,
             date: row.get(2)?,
+            white: row.get(3)?,
+            black: row.get(4)?,
         })
     })?;
     let mut out = Vec::new();
