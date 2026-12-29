@@ -229,13 +229,18 @@ function Board({
         });
       }
     } else {
+      const bestUci = arrows.get(0)?.[0]?.pv[0];
+      const bestParsed = bestUci ? parseUci(bestUci) : undefined;
+      const bestSan = bestParsed ? makeSan(pos, bestParsed) : undefined;
       storeMakeMove({
         payload: move,
         clock: pos.turn === "white" ? whiteTime : blackTime,
         liveGrade: currentNode.score
           ? {
               beforeScore: currentNode.score,
-              bestMove: arrows.get(0)?.[0]?.pv[0] === makeUci(move),
+              bestMove: bestUci === makeUci(move),
+              bestUci,
+              bestSan,
             }
           : undefined,
       });

@@ -1,4 +1,5 @@
 import {
+  Button,
   Group,
   Paper,
   Progress,
@@ -8,10 +9,10 @@ import {
   Table,
   Text,
 } from "@mantine/core";
-import { IconRefresh, IconZoomCheck } from "@tabler/icons-react";
+import { IconMessageDots, IconRefresh, IconZoomCheck } from "@tabler/icons-react";
 import equal from "fast-deep-equal";
 import { useAtom, useAtomValue } from "jotai";
-import { memo, useCallback, useContext, useMemo } from "react";
+import { memo, useCallback, useContext, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { cancelReport } from "@/state/store/reports";
@@ -22,6 +23,7 @@ import { activeTabAtom, currentReportModalOpenAtom } from "@/state/atoms";
 import { MoveClassBadge } from "@/components/common/MoveClassMarker";
 import { MOVE_CLASS_INFO, type MoveClassification } from "@/utils/moveClassification";
 import { getGameStats } from "@/utils/chess";
+import { generateAndApplyExplanations } from "@/utils/explainGame";
 
 import ReportModal from "./ReportModal";
 
@@ -36,8 +38,18 @@ function ReportPanel() {
 
   const inProgress = useStore(store, (s) => s.report.inProgress);
   const reportId = useStore(store, (s) => s.report.id);
+  const [explaining, setExplaining] = useState(false);
 
   const stats = useMemo(() => getGameStats(root), [root]);
+
+  const handleExplain = useCallback(async () => {
+    setExplaining(true);
+    try {
+      await generateAndApplyExplanations(store);
+    } finally {
+      setExplaining(false);
+    }
+  }, [store]);
 
   const hasMoves = stats.totalMoves > 0;
   const hasScores = stats.evaluatedMoves > 0;
@@ -81,25 +93,38 @@ function ReportPanel() {
               })}
             </Text>
           )}
-          <div style={{ width: compact ? "auto" : "100%" }}>
-            <ProgressButton
-              compact={compact}
-              key={reportId}
-              id={reportId ?? `report_${activeTab}`}
-              redoable
-              disabled={!hasMoves}
-              leftIcon={compact ? <IconRefresh size={14} /> : <IconZoomCheck size={14} />}
-              onClick={openReportingMode}
-              onCancel={handleCancel}
-              initInstalled={false}
-              labels={{
-                action,
-                completed: action,
-                inProgress: t("Board.Analysis.GeneratingReport"),
-              }}
-              inProgress={inProgress}
-            />
-          </div>
+          <Group gap={6} style={{ width: compact ? "auto" : "100%" }}>
+            {compact && (
+              <Button
+                size="xs"
+                variant="light"
+                loading={explaining}
+                leftSection={<IconMessageDots size={14} />}
+                onClick={() => void handleExplain()}
+              >
+                Explain moves
+              </Button>
+            )}
+            <div style={{ width: compact ? "auto" : "100%" }}>
+              <ProgressButton
+                compact={compact}
+                key={reportId}
+                id={reportId ?? `report_${activeTab}`}
+                redoable
+                disabled={!hasMoves}
+                leftIcon={compact ? <IconRefresh size={14} /> : <IconZoomCheck size={14} />}
+                onClick={openReportingMode}
+                onCancel={handleCancel}
+                initInstalled={false}
+                labels={{
+                  action,
+                  completed: action,
+                  inProgress: t("Board.Analysis.GeneratingReport"),
+                }}
+                inProgress={inProgress}
+              />
+            </div>
+          </Group>
         </Group>
         {hasScores && (
           <SimpleGrid cols={2} spacing="xs">

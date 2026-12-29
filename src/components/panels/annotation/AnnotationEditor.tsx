@@ -6,7 +6,7 @@ import { Markdown } from "@tiptap/markdown";
 import { useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { atom, useAtom, useAtomValue } from "jotai";
-import { useContext, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { TreeStateContext } from "@/components/common/TreeStateContext";
@@ -68,6 +68,23 @@ function AnnotationEditor() {
     },
     [position.join(","), editorMode],
   );
+
+  // Sync external comment updates (e.g. generated move explanations) when not typing.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || isSourceMode || editor.isFocused) return;
+    if (!editor.view || editor.view.isDestroyed) return;
+    const nextComment = currentNode.comment || "";
+    try {
+      if (editor.getMarkdown().trim() !== nextComment.trim()) {
+        editor.commands.setContent(nextComment || null, {
+          emitUpdate: false,
+          contentType: "markdown",
+        });
+      }
+    } catch {
+      // Editor may be mid-recreation while switching moves or tabs.
+    }
+  }, [editor, isSourceMode, currentNode.comment]);
 
   return (
     <RichTextEditor

@@ -1,5 +1,7 @@
 import type { DrawShape } from "@lichess-org/chessground/draw";
-import type { Move } from "chessops";
+import { makeUci, type Move } from "chessops";
+import { normalizeMove } from "chessops/chess";
+import { invoke } from "@tauri-apps/api/core";
 import { makeFen } from "chessops/fen";
 import { makeSan, parseSan } from "chessops/san";
 import { type Draft, produce } from "immer";
@@ -50,7 +52,7 @@ export interface TreeStoreState extends TreeState {
         mainline?: boolean;
         clock?: number;
         changeHeaders?: boolean;
-        liveGrade?: { beforeScore: Score; bestMove: boolean };
+        liveGrade?: { beforeScore: Score; bestMove: boolean; bestUci?: string; bestSan?: string };
     }) => void;
 
     appendMove: (args: { payload: Move; clock?: number }) => void;
@@ -65,7 +67,10 @@ export interface TreeStoreState extends TreeState {
     setStart: (start: number[]) => void;
 
     setAnnotation: (payload: Annotation) => void;
+    setClassification: (payload: MoveClassification | undefined) => void;
     setComment: (payload: string) => void;
+    setCommentAtPath: (path: number[], comment: string) => void;
+    setCommentsByPly: (entries: { ply: number; comment: string }[]) => void;
     setHeaders: (payload: GameHeaders) => void;
     setResult: (payload: Outcome) => void;
     setShapes: (shapes: DrawShape[]) => void;
@@ -468,6 +473,39 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     }
                 }),
             ),
+        setClassification: (payload) =>
+            set(
+                produce((state) => {
+                    state.dirty = true;
+                    const node = getNodeAtPath(state.root, state.position);
+                    if (!node) return;
+                    const next = node.classification === payload ? undefined : payload;
+                    node.classification = next;
+                    delete node.generatedGrade;
+                    if (
+                        state.report.inProgress &&
+                        state.position.every((index: number) => index === 0)
+                    ) {
+                        (state.report.manualGrades ??= {})[state.position.length] = true;
+                    }
+                    // Keep basic PGN NAG glyph aligned with the chosen classification.
+                    const nagMap: Partial<Record<MoveClassification, Annotation>> = {
+                        brilliant: "!!",
+                        great: "!",
+                        inaccuracy: "?!",
+                        mistake: "?",
+                        blunder: "??",
+                    };
+                    node.annotations = node.annotations.filter((a) => !isBasicAnnotation(a));
+                    const mapped = next ? nagMap[next] : undefined;
+                    if (mapped) {
+                        node.annotations.push(mapped);
+                        node.annotations.sort((a, b) =>
+                            ANNOTATION_INFO[a].nag > ANNOTATION_INFO[b].nag ? 1 : -1,
+                        );
+                    }
+                }),
+            ),
         setComment: (payload) =>
             set(
                 produce((state) => {
@@ -475,6 +513,34 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     const node = getNodeAtPath(state.root, state.position);
                     if (node) {
                         node.comment = payload;
+                    }
+                }),
+            ),
+        setCommentAtPath: (path, comment) =>
+            set(
+                produce((state) => {
+                    const node = getNodeAtPath(state.root, path);
+                    if (node) {
+                        state.dirty = true;
+                        node.comment = comment;
+                    }
+                }),
+            ),
+        setCommentsByPly: (entries) =>
+            set(
+                produce((state) => {
+                    if (entries.length === 0) return;
+                    state.dirty = true;
+                    const byPly = new Map(entries.map((e) => [e.ply, e.comment]));
+                    let node: TreeNode | undefined = state.root.children[0];
+                    let ply = 1;
+                    while (node) {
+                        const updated = byPly.get(ply);
+                        if (updated !== undefined) {
+                            node.comment = updated;
+                        }
+                        node = node.children[0];
+                        ply += 1;
                     }
                 }),
             ),
@@ -503,7 +569,24 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     setShapes(state, shapes);
                 }),
             ),
-        setScore: (score) =>
+        setScore: (score) => {
+            const explainHolder: {
+                payload: {
+                    path: number[];
+                    ply: number;
+                    fenBefore: string;
+                    fenAfter: string;
+                    playedUci: string;
+                    playedSan: string;
+                    classification: MoveClassification;
+                    bestUci: string | null;
+                    bestSan: string | null;
+                    evalBeforeCp: number | null;
+                    evalAfterCp: number | null;
+                    mateAfter: number | null;
+                    existingComment: string;
+                } | null;
+            } = { payload: null };
             set(
                 produce((state) => {
                     if (
@@ -516,15 +599,99 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     if (node) {
                         node.score = score;
                         if (node.liveGrade) {
+                            const prevClass = node.classification;
                             const color = node.halfMoves % 2 === 1 ? "white" : "black";
-                            const before = getWinChance(normalizeScore(node.liveGrade.beforeScore.value, color));
+                            const before = getWinChance(
+                                normalizeScore(node.liveGrade.beforeScore.value, color),
+                            );
                             const after = getWinChance(normalizeScore(score.value, color));
                             const loss = Math.max(0, before - after);
-                            node.classification = classifyLiveMove(loss, before, after, node.liveGrade.bestMove);
+                            const nextClass = classifyLiveMove(
+                                loss,
+                                before,
+                                after,
+                                node.liveGrade.bestMove,
+                            );
+                            node.classification = nextClass;
+                            const hasCoach = (node.comment ?? "").includes("**Coach:**");
+                            if (
+                                (prevClass !== nextClass || !hasCoach) &&
+                                node.move &&
+                                state.position.length > 0
+                            ) {
+                                const parentPath = state.position.slice(0, -1);
+                                const parent = getNodeAtPath(state.root, parentPath);
+                                const [beforePos] = parent ? positionFromFen(parent.fen) : [null];
+                                if (parent && beforePos) {
+                                    const playedUci = makeUci(normalizeMove(beforePos, node.move));
+                                    const toWhiteCp = (sv: Score["value"]) =>
+                                        sv.type === "cp"
+                                            ? sv.value
+                                            : sv.type === "mate"
+                                              ? sv.value > 0
+                                                  ? 1000
+                                                  : sv.value < 0
+                                                    ? -1000
+                                                    : 0
+                                              : null;
+                                    explainHolder.payload = {
+                                        path: [...state.position],
+                                        ply: state.position.length,
+                                        fenBefore: parent.fen,
+                                        fenAfter: node.fen,
+                                        playedUci,
+                                        playedSan: node.san || playedUci,
+                                        classification: nextClass,
+                                        bestUci: node.liveGrade.bestUci ?? null,
+                                        bestSan: node.liveGrade.bestSan ?? null,
+                                        evalBeforeCp: toWhiteCp(node.liveGrade.beforeScore.value),
+                                        evalAfterCp: toWhiteCp(score.value),
+                                        mateAfter: score.value.type === "mate" ? score.value.value : null,
+                                        existingComment: node.comment ?? "",
+                                    };
+                                }
+                            }
                         }
                     }
                 }),
-            ),
+            );
+            if (explainHolder.payload) {
+                const payload = explainHolder.payload;
+                void invoke<{ ply: number; explanation: string }[]>("explain_game_moves", {
+                    moves: [
+                        {
+                            ply: payload.ply,
+                            fenBefore: payload.fenBefore,
+                            fenAfter: payload.fenAfter,
+                            playedUci: payload.playedUci,
+                            playedSan: payload.playedSan,
+                            classification: payload.classification,
+                            bestUci: payload.bestUci,
+                            bestSan: payload.bestSan,
+                            oppBestUci: null,
+                            oppBestSan: null,
+                            evalBeforeCp: payload.evalBeforeCp,
+                            evalAfterCp: payload.evalAfterCp,
+                            mateAfter: payload.mateAfter,
+                        },
+                    ],
+                })
+                    .then((outputs) => {
+                        const text = outputs?.[0]?.explanation;
+                        if (!text) return;
+                        const coachLine = `**Coach:** ${text}`;
+                        const trimmed = (getNodeAtPath(get().root, payload.path)?.comment ?? "").trim();
+                        const coachRe = /^\*\*Coach:\*\*.*$/gm;
+                        const merged = !trimmed
+                            ? coachLine
+                            : coachRe.test(trimmed)
+                              ? trimmed.replace(coachRe, coachLine)
+                              : `${coachLine}\n\n${trimmed}`;
+                        get().setCommentAtPath(payload.path, merged);
+                    })
+                    .catch(() => {});
+            }
+        },
         addAnalysis: (analysis, options) =>
             set(
                 produce((state) => {

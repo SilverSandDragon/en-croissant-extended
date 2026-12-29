@@ -3,7 +3,7 @@ import { IconFlag } from "@tabler/icons-react";
 import { useAtom } from "jotai";
 import type { ReactNode, RefObject } from "react";
 import { currentShowCommentsAtom, moveNotationTypeAtom } from "@/state/atoms";
-import { ANNOTATION_INFO, type Annotation, addPieceSymbol } from "@/utils/annotation";
+import { ANNOTATION_INFO, type Annotation, addPieceSymbol, isBasicAnnotation } from "@/utils/annotation";
 import type { MoveClassification } from "@/utils/moveClassification";
 import { MoveClassBadge } from "./MoveClassMarker";
 import classes from "./MoveCell.module.css";
@@ -71,7 +71,11 @@ function MoveCell({ ref, ...props }: MoveCellProps) {
         {props.isStart && <IconFlag style={{ marginRight: 5 }} size="0.875rem" />}
         {props.classification && <MoveClassBadge classification={props.classification} />}
         {moveNotationType === "symbols" ? addPieceSymbol(props.move) : props.move}
-        {showComments ? props.annotations.join("") : ""}
+        {showComments
+          ? props.annotations
+              .filter((a) => !props.classification || !isBasicAnnotation(a))
+              .join("")
+          : ""}
       </Box>
       {props.rightAccessory && (
         <Box component="span" className={classes.rightAccessory}>

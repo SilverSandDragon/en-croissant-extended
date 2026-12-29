@@ -14,10 +14,57 @@ import { atom, useAtom } from "jotai";
 import { memo, useContext } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
+import { MoveClassBadge } from "@/components/common/MoveClassMarker";
 import { TreeStateContext } from "@/components/common/TreeStateContext";
 import { ANNOTATION_INFO, type Annotation, isBasicAnnotation } from "@/utils/annotation";
+import { MOVE_CLASS_INFO, type MoveClassification } from "@/utils/moveClassification";
 import { getNodeAtPath } from "@/utils/treeReducer";
 import AnnotationEditor from "./AnnotationEditor";
+
+const CLASS_ORDER: MoveClassification[] = [
+  "brilliant",
+  "great",
+  "best",
+  "excellent",
+  "good",
+  "book",
+  "inaccuracy",
+  "mistake",
+  "miss",
+  "blunder",
+];
+
+const ClassButton = memo(function ClassButton({
+  currentClass,
+  classification,
+}: {
+  currentClass?: MoveClassification;
+  classification: MoveClassification;
+}) {
+  const store = useContext(TreeStateContext)!;
+  const setClassification = useStore(store, (s) => s.setClassification);
+  const info = MOVE_CLASS_INFO[classification];
+  const isActive = currentClass === classification;
+  return (
+    <Tooltip label={info.label} position="bottom" withArrow>
+      <ActionIcon
+        onClick={() => setClassification(classification)}
+        variant={isActive ? "light" : "default"}
+        color={isActive ? info.color : "gray"}
+        size="lg"
+        aria-label={info.label}
+        aria-pressed={isActive}
+        style={
+          isActive
+            ? { borderColor: info.background, boxShadow: `0 0 0 1px ${info.background}` }
+            : undefined
+        }
+      >
+        <MoveClassBadge classification={classification} size={18} />
+      </ActionIcon>
+    </Tooltip>
+  );
+});
 
 const SymbolButton = memo(function SymbolButton({
   curAnnotations,
@@ -62,16 +109,14 @@ function AnnotationPanel() {
   return (
     <Stack h="100%" gap={0} py="sm">
       <Stack gap={0}>
-        <Group grow px="sm">
-          {BASIC.map((annotation) => {
-            return (
-              <SymbolButton
-                key={annotation}
-                curAnnotations={currentNode.annotations}
-                annotation={annotation}
-              />
-            );
-          })}
+        <Group grow gap={4} px="sm">
+          {CLASS_ORDER.map((classification) => (
+            <ClassButton
+              key={classification}
+              currentClass={currentNode.classification}
+              classification={classification}
+            />
+          ))}
         </Group>
         <Divider
           label={
@@ -92,6 +137,15 @@ function AnnotationPanel() {
 
       <Collapse expanded={showMoreSymbols} px="sm">
         <Stack mb="md">
+          <Group grow>
+            {BASIC.map((annotation) => (
+              <SymbolButton
+                key={annotation}
+                curAnnotations={currentNode.annotations}
+                annotation={annotation}
+              />
+            ))}
+          </Group>
           <Group grow>
             {ADVANTAGE.map((annotation) => (
               <SymbolButton

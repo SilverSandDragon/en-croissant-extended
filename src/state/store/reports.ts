@@ -7,6 +7,7 @@ import {
     type MoveAnalysis,
 } from "@/bindings";
 import { getMainLine } from "@/utils/chess";
+import { generateAndApplyExplanations } from "@/utils/explainGame";
 import type { TreeNode } from "@/utils/treeReducer";
 import type { TreeStore } from "./tree";
 
@@ -85,6 +86,7 @@ export async function runReport(tab: string, store: TreeStore, request: ReportRe
         );
         if (analysis.status === "ok" && store.getState().report.id === id) {
             addAnalysis(analysis.data, { ...options, streamed });
+            void generateAndApplyExplanations(store, analysis.data).catch(() => {});
         }
     } finally {
         finish();

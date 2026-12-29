@@ -55,6 +55,24 @@ export function applyAnalysis(state: TreeState, analysis: Analysis, options?: Re
                     result,
                     node.generatedGrade,
                 );
+                // Keep generated basic NAG glyph consistent with classification so
+                // `★ Nxf3+` never displays a conflicting trailing `!`.
+                if (
+                    node.classification === "best" &&
+                    node.generatedGrade &&
+                    node.generatedGrade !== "!!" &&
+                    node.generatedGrade !== "!"
+                ) {
+                    node.annotations = node.annotations.filter((a) => a !== node.generatedGrade);
+                    delete node.generatedGrade;
+                }
+                if (
+                    node.classification === "best" &&
+                    !state.report.manualGrades?.[ply] &&
+                    node.annotations.some((a) => a === "!")
+                ) {
+                    node.classification = "great";
+                }
             }
             if (result.novelty && !state.report.manualNovelties?.[ply]) {
                 node.annotations.push("N");

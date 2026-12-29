@@ -12,6 +12,7 @@ mod db;
 mod engine;
 mod error;
 mod game;
+mod move_explain;
 mod vision;
 
 mod fs;
@@ -143,6 +144,7 @@ fn main() {
             advanced_stats::compute_tactics_stats,
             advanced_stats::get_insights_summary,
             advanced_stats::compute_insights_stats,
+            move_explain::explain_game_moves,
             cancel_analysis,
             stop_engine,
             kill_engine,

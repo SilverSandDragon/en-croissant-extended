@@ -1683,7 +1683,16 @@ export default function AdvancedStatsPage() {
             key={category.id}
             active={selected === category.id}
             label={category.label}
-            leftSection={<Text>{category.icon}</Text>}
+            leftSection={
+              <Text
+                w={22}
+                ta="center"
+                lh={1}
+                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+              >
+                {category.icon}
+              </Text>
+            }
             onClick={() => setSelected(category.id)}
           />
         ))}
