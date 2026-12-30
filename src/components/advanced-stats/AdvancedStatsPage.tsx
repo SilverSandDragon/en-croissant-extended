@@ -592,12 +592,51 @@ const TIME_CONTROL_OPTIONS = [
 
 type TimeControlKey = (typeof TIME_CONTROL_OPTIONS)[number]["value"];
 
+type TimeDailyPoint = {
+  date: string;
+  games: number;
+  timedGames: number;
+  lowTimeMoves: number;
+  lowTimeAccuracy: number | null;
+  timeBlunderRate: number | null;
+  fastLossRate: number | null;
+};
+
+type TimeStatsSummary = {
+  sourceDatabase: string;
+  timeControlFilter: string;
+  detectedPlayer: string | null;
+  gamesConsidered: number;
+  timedGames: number;
+  reviewedTimedGames: number;
+  totalLosses: number;
+  overallAccuracy: number | null;
+  fastLossCount: number;
+  fastLossRate: number | null;
+  timeBlunderCount: number;
+  lowTimeMoves: number;
+  timeBlunderRate: number | null;
+  flagCount: number;
+  flagRate: number | null;
+  lowTimeAccuracy: number | null;
+  swindleWins: number;
+  swindleOpportunities: number;
+  swindleRate: number | null;
+  timeAdvantageGames: number;
+  timeAdvantageRate: number | null;
+  timeUsageGames: number;
+  timeUsagePct: number | null;
+  avgTimePerMoveSecs: number | null;
+  dailyTrend: TimeDailyPoint[];
+};
+
 const categories = [
   { id: "overview", label: "Overview", icon: "▦" },
   { id: "openings", label: "Openings", icon: "📚" },
   { id: "tactics", label: "Tactics", icon: "🎯" },
   { id: "strategy", label: "Strategy", icon: "♞" },
   { id: "endgames", label: "Endgames", icon: "♟" },
+  { id: "time", label: "Time", icon: "⏳" },
   { id: "brilliant", label: "Brilliant Moves", icon: "‼" },
 ] as const;
 
@@ -1029,6 +1068,12 @@ export default function AdvancedStatsPage() {
   const [summary, setSummary] = useState<AdvancedStatsSummary | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [timeSummary, setTimeSummary] = useState<TimeStatsSummary | null>(null);
+  const [timeLoading, setTimeLoading] = useState(false);
+  const [timeError, setTimeError] = useState<string | null>(null);
+  const [timeViewMode, setTimeViewMode] = useState<"all" | "strengths">("all");
+  const [timeChartMetric, setTimeChartMetric] = useState<"accuracy" | "blunders">("accuracy");
+  const timeRequestSeq = useRef(0);
   const statsPathRef = useRef<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
   const progressOffsetRef = useRef(0);
@@ -1179,6 +1224,41 @@ export default function AdvancedStatsPage() {
     ],
   );
 
+  const refreshTimeSummary = useCallback(
+    async (dbFile: string | undefined = database?.file) => {
+      if (!dbFile) {
+        setTimeSummary(null);
+        setTimeError(null);
+        return;
+      }
+      const seq = ++timeRequestSeq.current;
+      setTimeLoading(true);
+      setTimeError(null);
+      try {
+        const statsPath = await getStatsPath();
+        const result = await invoke<TimeStatsSummary>("get_time_stats", {
+          sourceDatabase: dbFile,
+          statsPath,
+          timeControl,
+          startDate,
+          endDate,
+        });
+        if (seq === timeRequestSeq.current) {
+          setTimeSummary(result);
+        }
+      } catch (error) {
+        if (seq === timeRequestSeq.current) {
+          setTimeError(String(error));
+        }
+      } finally {
+        if (seq === timeRequestSeq.current) {
+          setTimeLoading(false);
+        }
+      }
+    },
+    [database?.file, getStatsPath, startDate, endDate, timeControl],
+  );
+
   useEffect(() => {
     if (
       selected === "openings" ||
@@ -1189,7 +1269,10 @@ export default function AdvancedStatsPage() {
     ) {
       void refreshInsightsSummary(database?.file);
     }
-  }, [selected, database?.file, engine, refreshInsightsSummary]);
+    if (selected === "time") {
+      void refreshTimeSummary(database?.file);
+    }
+  }, [selected, database?.file, engine, refreshInsightsSummary, refreshTimeSummary]);
 
   async function openBrilliantGame(item: BrilliantMoveItem) {
     if (!database) return;
@@ -2409,7 +2492,473 @@ export default function AdvancedStatsPage() {
             </Stack>
           )}
 
-          {selected !== "overview" && selected !== "tactics" && (
+          {selected === "time" && (
+            <Stack gap="md">
+              {timeError && (
+                <Alert icon={<IconAlertCircle size={16} />} color="red" variant="light">
+                  Failed to load time stats: {timeError}
+                </Alert>
+              )}
+
+              <Card withBorder p="sm">
+                <Stack gap="xs">
+                  <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
+                    <Stack gap={0}>
+                      <Group gap="xs">
+                        <Text size="sm" fw={600}>
+                          {timeChartMetric === "accuracy"
+                            ? "Low Time Accuracy by Day"
+                            : "Time Blunder Rate by Day"}
+                        </Text>
+                        <Badge variant="light" color="cyan" size="xs">
+                          {timeSummary
+                            ? `${timeSummary.timedGames.toLocaleString()} timed games`
+                            : timeLoading
+                              ? "Loading..."
+                              : "No data"}
+                        </Badge>
+                      </Group>
+                      <Text size="xs" c="dimmed">
+                        Moves made with low clock (15% of base time, clamped 10s–60s) ·{" "}
+                        {activeTimeframeLabel}
+                        {timeSummary?.avgTimePerMoveSecs != null &&
+                          ` · avg ${timeSummary.avgTimePerMoveSecs.toFixed(1)}s/move`}
+                      </Text>
+                    </Stack>
+                    <Group gap="md" align="center">
+                      <SegmentedControl
+                        size="xs"
+                        value={timeChartMetric}
+                        onChange={(v) => setTimeChartMetric(v as "accuracy" | "blunders")}
+                        data={[
+                          { value: "accuracy", label: "Accuracy" },
+                          { value: "blunders", label: "Blunder %" },
+                        ]}
+                      />
+                      <Stack gap={0} align="flex-end">
+                        <Text size="xs" c="dimmed">
+                          Low Time Accuracy
+                        </Text>
+                        <Group gap={6} align="baseline">
+                          <Text size="lg" fw={700} c="cyan.3" lh={1.1}>
+                            {fmtAccuracy(timeSummary?.lowTimeAccuracy)}
+                          </Text>
+                          {(() => {
+                            const pts = (timeSummary?.dailyTrend ?? []).filter(
+                              (d) => d.lowTimeAccuracy != null,
+                            );
+                            if (pts.length < 2) return null;
+                            const delta =
+                              pts[pts.length - 1].lowTimeAccuracy! - pts[0].lowTimeAccuracy!;
+                            if (!Number.isFinite(delta) || Math.abs(delta) < 0.1) return null;
+                            return (
+                              <Text
+                                size="xs"
+                                fw={600}
+                                c={delta >= 0 ? "teal.4" : "red.4"}
+                              >
+                                {delta >= 0 ? "↑" : "↓"} {Math.abs(delta).toFixed(1)}%
+                              </Text>
+                            );
+                          })()}
+                        </Group>
+                      </Stack>
+                    </Group>
+                  </Group>
+
+                  {(() => {
+                    const chartData = (timeSummary?.dailyTrend ?? [])
+                      .map((d) => ({
+                        date: d.date,
+                        Value:
+                          timeChartMetric === "accuracy"
+                            ? d.lowTimeAccuracy != null
+                              ? Number(d.lowTimeAccuracy.toFixed(1))
+                              : null
+                            : d.timeBlunderRate != null
+                              ? Number(d.timeBlunderRate.toFixed(1))
+                              : null,
+                        games: d.timedGames,
+                        moves: d.lowTimeMoves,
+                      }))
+                      .filter((d) => d.Value !== null);
+                    if (chartData.length === 0) {
+                      return (
+                        <Text size="sm" c="dimmed" py="lg" ta="center">
+                          {timeLoading
+                            ? "Computing time statistics from game clocks..."
+                            : "No low-time reviewed moves with clock data in this timeframe."}
+                        </Text>
+                      );
+                    }
+                    return (
+                      <AreaChart
+                        h={210}
+                        data={chartData}
+                        dataKey="date"
+                        xAxisProps={{ tickFormatter: formatDayLabel, minTickGap: 64 }}
+                        yAxisProps={{
+                          domain: timeChartMetric === "accuracy" ? ["auto", 100] : [0, "auto"],
+                          width: 42,
+                        }}
+                        tooltipProps={{
+                          content: ({ label, payload }) => {
+                            if (!payload || payload.length === 0) return null;
+                            const row = payload[0]?.payload as {
+                              Value: number;
+                              games: number;
+                              moves: number;
+                            };
+                            return (
+                              <Paper withBorder p="xs" shadow="sm">
+                                <Text size="xs" fw={600}>
+                                  {formatDayLabel(String(label ?? ""))}
+                                </Text>
+                                <Text size="xs" c="cyan.3">
+                                  {timeChartMetric === "accuracy" ? "Accuracy" : "Blunder rate"}:{" "}
+                                  {row.Value.toFixed(1)}%
+                                </Text>
+                                <Text size="xs" c="dimmed">
+                                  {row.moves} low-time moves · {row.games} timed games
+                                </Text>
+                              </Paper>
+                            );
+                          },
+                        }}
+                        series={[
+                          {
+                            name: "Value",
+                            label:
+                              timeChartMetric === "accuracy"
+                                ? "Low Time Accuracy"
+                                : "Time Blunder Rate",
+                            color: timeChartMetric === "accuracy" ? "cyan.4" : "orange.5",
+                          },
+                        ]}
+                        curveType="monotone"
+                        withDots={chartData.length <= 2}
+                        withLegend={false}
+                      />
+                    );
+                  })()}
+                </Stack>
+              </Card>
+
+              <Group justify="space-between" wrap="wrap" gap="sm">
+                <SegmentedControl
+                  size="xs"
+                  value={timeViewMode}
+                  onChange={(v) => setTimeViewMode(v as "all" | "strengths")}
+                  data={[
+                    { value: "all", label: "All Time Stats" },
+                    { value: "strengths", label: "Strengths And Weaknesses" },
+                  ]}
+                />
+                {timeSummary?.detectedPlayer && (
+                  <Text size="xs" c="dimmed">
+                    As {timeSummary.detectedPlayer} · {timeSummary.reviewedTimedGames.toLocaleString()}{" "}
+                    reviewed timed games
+                  </Text>
+                )}
+              </Group>
+
+              {(() => {
+                const overallAcc = timeSummary?.overallAccuracy ?? null;
+                const lowAcc = timeSummary?.lowTimeAccuracy ?? null;
+                const accDelta =
+                  overallAcc != null && lowAcc != null ? lowAcc - overallAcc : null;
+
+                type TimeStatRow = {
+                  id: string;
+                  label: string;
+                  value: string;
+                  color: string;
+                  detail: string;
+                  tag?: { label: string; color: string };
+                  isStrength?: boolean;
+                };
+
+                const rows: TimeStatRow[] = [
+                  {
+                    id: "time:fast-loss",
+                    label: "Fast Loss Rate",
+                    value:
+                      timeSummary?.fastLossRate != null
+                        ? `${timeSummary.fastLossRate.toFixed(1)}%`
+                        : "—",
+                    color:
+                      timeSummary?.fastLossRate == null
+                        ? "dimmed"
+                        : timeSummary.fastLossRate <= 5
+                          ? "teal.4"
+                          : timeSummary.fastLossRate <= 15
+                            ? "yellow.4"
+                            : "red.4",
+                    detail: `${timeSummary?.fastLossCount ?? 0} fast losses out of ${timeSummary?.gamesConsidered ?? 0} games (lost with >= 50% of base clock remaining, or <= 20 moves if no clock data).`,
+                    tag:
+                      timeSummary?.fastLossRate == null
+                        ? undefined
+                        : timeSummary.fastLossRate <= 8
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Watch", color: "orange" },
+                    isStrength:
+                      timeSummary?.fastLossRate != null ? timeSummary.fastLossRate <= 8 : undefined,
+                  },
+                  {
+                    id: "time:blunders",
+                    label: "Time Blunders",
+                    value:
+                      timeSummary?.timeBlunderRate != null
+                        ? `${timeSummary.timeBlunderRate.toFixed(1)}%`
+                        : "—",
+                    color:
+                      timeSummary?.timeBlunderRate == null
+                        ? "dimmed"
+                        : timeSummary.timeBlunderRate <= 3
+                          ? "teal.4"
+                          : timeSummary.timeBlunderRate <= 8
+                            ? "yellow.4"
+                            : "red.4",
+                    detail: `${timeSummary?.timeBlunderCount ?? 0} blunders (>= 200 cp loss) out of ${timeSummary?.lowTimeMoves ?? 0} moves played under low clock.`,
+                    tag:
+                      timeSummary?.timeBlunderRate == null
+                        ? undefined
+                        : timeSummary.timeBlunderRate <= 5
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Weakness", color: "red" },
+                    isStrength:
+                      timeSummary?.timeBlunderRate != null
+                        ? timeSummary.timeBlunderRate <= 5
+                        : undefined,
+                  },
+                  {
+                    id: "time:flag-rate",
+                    label: "Flag Rate",
+                    value:
+                      timeSummary?.flagRate != null ? `${timeSummary.flagRate.toFixed(1)}%` : "—",
+                    color:
+                      timeSummary?.flagRate == null
+                        ? "dimmed"
+                        : timeSummary.flagRate <= 5
+                          ? "teal.4"
+                          : timeSummary.flagRate <= 15
+                            ? "yellow.4"
+                            : "red.4",
+                    detail: `${timeSummary?.flagCount ?? 0} losses finishing at <= increment + 1.5s without checkmate, out of ${timeSummary?.totalLosses ?? 0} losses with clock data.`,
+                    tag:
+                      timeSummary?.flagRate == null
+                        ? undefined
+                        : timeSummary.flagRate <= 5
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Weakness", color: "red" },
+                    isStrength: timeSummary?.flagRate != null ? timeSummary.flagRate <= 5 : undefined,
+                  },
+                  {
+                    id: "time:low-acc",
+                    label: "Low Time Accuracy",
+                    value: fmtAccuracy(lowAcc),
+                    color:
+                      lowAcc == null
+                        ? "dimmed"
+                        : accDelta != null && accDelta >= -3
+                          ? "teal.4"
+                          : "yellow.4",
+                    detail:
+                      accDelta != null
+                        ? `Move-weighted harmonic mean over ${timeSummary?.lowTimeMoves ?? 0} low-time moves. Overall accuracy is ${overallAcc!.toFixed(1)}% (${accDelta >= 0 ? "+" : ""}${accDelta.toFixed(1)}% delta under pressure).`
+                        : `Move-weighted harmonic mean over ${timeSummary?.lowTimeMoves ?? 0} moves played with low clock remaining.`,
+                    tag:
+                      accDelta == null
+                        ? undefined
+                        : accDelta >= -3
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Drops under pressure", color: "orange" },
+                    isStrength: accDelta != null ? accDelta >= -3 : undefined,
+                  },
+                  {
+                    id: "time:swindle",
+                    label: "Swindle Rate",
+                    value:
+                      timeSummary?.swindleRate != null
+                        ? `${timeSummary.swindleRate.toFixed(1)}%`
+                        : "—",
+                    color:
+                      timeSummary?.swindleRate == null
+                        ? "dimmed"
+                        : timeSummary.swindleRate >= 10
+                          ? "teal.4"
+                          : "orange.4",
+                    detail: `Won ${timeSummary?.swindleWins ?? 0} of ${timeSummary?.swindleOpportunities ?? 0} reviewed games after being down <= -2.00 pawns at move 10 or later.`,
+                    tag:
+                      timeSummary?.swindleRate == null
+                        ? undefined
+                        : timeSummary.swindleRate >= 10
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Growth area", color: "orange" },
+                    isStrength:
+                      timeSummary?.swindleRate != null ? timeSummary.swindleRate >= 10 : undefined,
+                  },
+                  {
+                    id: "time:advantage",
+                    label: "Time Advantage Rate",
+                    value:
+                      timeSummary?.timeAdvantageRate != null
+                        ? `${timeSummary.timeAdvantageRate.toFixed(1)}%`
+                        : "—",
+                    color:
+                      timeSummary?.timeAdvantageRate == null
+                        ? "dimmed"
+                        : timeSummary.timeAdvantageRate >= 50
+                          ? "teal.4"
+                          : "yellow.4",
+                    detail: `Had >= 10% more average remaining clock than the opponent from move 8 onward in ${timeSummary?.timeAdvantageGames ?? 0} of ${timeSummary?.timedGames ?? 0} timed games.`,
+                    tag:
+                      timeSummary?.timeAdvantageRate == null
+                        ? undefined
+                        : timeSummary.timeAdvantageRate >= 50
+                          ? { label: "Strength", color: "teal" }
+                          : { label: "Weakness", color: "red" },
+                    isStrength:
+                      timeSummary?.timeAdvantageRate != null
+                        ? timeSummary.timeAdvantageRate >= 50
+                        : undefined,
+                  },
+                  {
+                    id: "time:usage",
+                    label: "Time Usage",
+                    value:
+                      timeSummary?.timeUsagePct != null
+                        ? `${timeSummary.timeUsagePct.toFixed(1)}%`
+                        : "—",
+                    color:
+                      timeSummary?.timeUsagePct == null
+                        ? "dimmed"
+                        : timeSummary.timeUsagePct >= 40 && timeSummary.timeUsagePct <= 85
+                          ? "teal.4"
+                          : "yellow.4",
+                    detail: `Average share of starting clock used by the end of each game across ${timeSummary?.timeUsageGames ?? 0} timed games (clamped 0%–100%). Balanced range is ~40%–85%.`,
+                    tag:
+                      timeSummary?.timeUsagePct == null
+                        ? undefined
+                        : timeSummary.timeUsagePct >= 40 && timeSummary.timeUsagePct <= 85
+                          ? { label: "Balanced", color: "teal" }
+                          : timeSummary.timeUsagePct < 40
+                            ? { label: "Playing too fast", color: "orange" }
+                            : { label: "Heavy usage", color: "orange" },
+                    isStrength:
+                      timeSummary?.timeUsagePct != null
+                        ? timeSummary.timeUsagePct >= 40 && timeSummary.timeUsagePct <= 85
+                        : undefined,
+                  },
+                ];
+
+                const visibleRows =
+                  timeViewMode === "strengths"
+                    ? [
+                        ...rows.filter((r) => r.isStrength === true),
+                        ...rows.filter((r) => r.isStrength === false),
+                      ]
+                    : rows;
+
+                return (
+                  <Stack gap="xs">
+                    <Group justify="space-between" align="baseline">
+                      <Title order={4}>
+                        {timeViewMode === "all" ? "Time Stats" : "Strengths And Weaknesses"}
+                      </Title>
+                      <Text size="xs" c="dimmed">
+                        Click any row for formula &amp; counts
+                      </Text>
+                    </Group>
+                    <Paper withBorder>
+                      <Table highlightOnHover>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>Stat</Table.Th>
+                            <Table.Th ta="center" w={140}>
+                              {timeViewMode === "strengths" ? "Signal" : "Status"}
+                            </Table.Th>
+                            <Table.Th ta="right" w={110}>
+                              You
+                            </Table.Th>
+                            <Table.Th ta="right" w={90}>
+                              Peers
+                            </Table.Th>
+                            <Table.Th w={44} />
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {visibleRows.map((row) => {
+                            const exp = !!expandedRows[row.id];
+                            return (
+                              <Fragment key={row.id}>
+                                <Table.Tr
+                                  onClick={() => toggleRow(row.id)}
+                                  style={{ cursor: "pointer" }}
+                                >
+                                  <Table.Td fw={500}>{row.label}</Table.Td>
+                                  <Table.Td ta="center">
+                                    {row.tag ? (
+                                      <Badge size="xs" variant="light" color={row.tag.color}>
+                                        {row.tag.label}
+                                      </Badge>
+                                    ) : (
+                                      <Text size="xs" c="dimmed">
+                                        —
+                                      </Text>
+                                    )}
+                                  </Table.Td>
+                                  <Table.Td ta="right" fw={600} c={row.color}>
+                                    {row.value}
+                                  </Table.Td>
+                                  <Table.Td
+                                    ta="right"
+                                    c="dimmed"
+                                    title="No public Elo peer dataset exists for custom time-management metrics."
+                                  >
+                                    —
+                                  </Table.Td>
+                                  <Table.Td ta="right" w={44}>
+                                    <ExpandChevron expanded={exp} />
+                                  </Table.Td>
+                                </Table.Tr>
+                                {exp && (
+                                  <Table.Tr style={{ backgroundColor: "rgba(255, 255, 255, 0.025)" }}>
+                                    <Table.Td colSpan={5} py="xs" px="md">
+                                      <Text size="xs" c="dimmed">
+                                        {row.detail}
+                                      </Text>
+                                    </Table.Td>
+                                  </Table.Tr>
+                                )}
+                              </Fragment>
+                            );
+                          })}
+                          {visibleRows.length === 0 && (
+                            <Table.Tr>
+                              <Table.Td colSpan={5} ta="center" c="dimmed" py="md">
+                                No timed stats available yet for this filter.
+                              </Table.Td>
+                            </Table.Tr>
+                          )}
+                        </Table.Tbody>
+                      </Table>
+                    </Paper>
+                  </Stack>
+                );
+              })()}
+
+              <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
+                Time metrics are computed live from PGN `[%clk]` / `[%timestamp]` annotations in
+                your database joined with saved Stockfish reviews—no engine re-run required.{" "}
+                <strong>Peers</strong> shows &ldquo;—&rdquo; because no public Elo-stratified peer
+                tables exist for these custom time metrics; statuses compare your own performance
+                (e.g. Low Time Accuracy vs your Overall Accuracy).
+              </Alert>
+            </Stack>
+          )}
+
+          {selected !== "overview" && selected !== "tactics" && selected !== "time" && (
             <Stack gap="md">
               <Card withBorder p="sm">
                 <Group justify="space-between" wrap="wrap" gap="sm">

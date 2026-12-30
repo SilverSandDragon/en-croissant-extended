@@ -480,6 +480,60 @@ pub fn get_database_game_dates(
     Ok(out)
 }
 
+pub(crate) struct GameClockRecord {
+    pub id: i64,
+    pub result: String,
+    pub date: Option<String>,
+    pub white: String,
+    pub black: String,
+    pub time_control: String,
+    pub site: String,
+    pub ply_count: Option<i64>,
+    pub annotations: Option<Vec<u8>>,
+}
+
+pub(crate) fn get_database_game_clocks(
+    state: &AppState,
+    path: &Path,
+) -> Result<Vec<GameClockRecord>, Error> {
+    let db_pool = get_duckdb_pool(state, path)?;
+    let db = db_pool.get()?;
+    let mut stmt = db.prepare(
+        "SELECT id::BIGINT, COALESCE(result, ''), strftime(utc_timestamp, '%Y-%m-%d'),
+                COALESCE(white, ''), COALESCE(black, ''),
+                COALESCE(time_control, ''), COALESCE(site, ''),
+                ply_count, annotations
+         FROM games
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(GameClockRecord {
+            id: row.get(0)?,
+            result: row.get(1)?,
+            date: row.get(2)?,
+            white: row.get(3)?,
+            black: row.get(4)?,
+            time_control: row.get(5)?,
+            site: row.get(6)?,
+            ply_count: row.get(7)?,
+            annotations: row.get(8)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn extract_mainline_clocks_from_blob(
+    data: &[u8],
+    base_seconds: Option<f64>,
+    increment_seconds: f64,
+) -> std::collections::BTreeMap<u32, f64> {
+    annotations::extract_mainline_clocks(data, base_seconds, increment_seconds)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn edit_db_info(

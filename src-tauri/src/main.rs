@@ -9,6 +9,7 @@ mod advanced_stats_insights;
 mod advanced_stats_learning;
 mod advanced_stats_metrics;
 mod advanced_stats_tactics;
+mod advanced_stats_time;
 mod db;
 mod engine;
 mod error;
@@ -148,6 +149,7 @@ fn main() {
             advanced_stats_learning::get_learning_plan,
             advanced_stats_learning::get_custom_puzzles,
             advanced_stats_learning::get_opening_practice_lines,
+            advanced_stats_time::get_time_stats,
             move_explain::explain_game_moves,
             cancel_analysis,
             stop_engine,

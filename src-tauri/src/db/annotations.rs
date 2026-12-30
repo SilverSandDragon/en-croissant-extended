@@ -96,6 +96,107 @@ fn decode(data: &[u8]) -> Result<Annotations, String> {
     serde_json::from_reader(std::io::BufReader::new(decoder)).map_err(|e| e.to_string())
 }
 
+/// Parses a PGN clock value like `0:09:58.2`, `09:58`, or `1:00:00` into seconds.
+pub(crate) fn parse_clock_value(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    match parts.len() {
+        3 => {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let s: f64 = parts[2].parse().ok()?;
+            if h >= 0.0 && m >= 0.0 && s >= 0.0 {
+                Some(h * 3600.0 + m * 60.0 + s)
+            } else {
+                None
+            }
+        }
+        2 => {
+            let m: f64 = parts[0].parse().ok()?;
+            let s: f64 = parts[1].parse().ok()?;
+            if m >= 0.0 && s >= 0.0 {
+                Some(m * 60.0 + s)
+            } else {
+                None
+            }
+        }
+        1 => parts[0].parse::<f64>().ok().filter(|v| *v >= 0.0),
+        _ => None,
+    }
+}
+
+/// Extracts a 1-based ply -> remaining clock (seconds) map directly from the
+/// zstd-compressed `annotations` blob without decoding `movedata`.
+/// Supports standard `[%clk H:MM:SS(.f)]` tags and Chess.com `[%timestamp N]`
+/// move-time tags (tenths of a second) when `base_seconds` is known.
+pub(crate) fn extract_mainline_clocks(
+    data: &[u8],
+    base_seconds: Option<f64>,
+    increment_seconds: f64,
+) -> BTreeMap<u32, f64> {
+    let mut out = BTreeMap::new();
+    let Ok(annotations) = decode(data) else {
+        return out;
+    };
+    let mut white_clk = base_seconds;
+    let mut black_clk = base_seconds;
+    for (&event, items) in &annotations.events {
+        if event == 0 {
+            continue;
+        }
+        let ply = event as u32;
+        let mut found_clk: Option<f64> = None;
+        let mut found_ts_secs: Option<f64> = None;
+        for item in items {
+            if let Annotation::Comment(text) = item {
+                if let Some(pos) = text.find("[%clk ") {
+                    let rest = &text[pos + 6..];
+                    if let Some(end) = rest.find(']') {
+                        if let Some(secs) = parse_clock_value(&rest[..end]) {
+                            found_clk = Some(secs);
+                        }
+                    }
+                }
+                if found_clk.is_none() {
+                    if let Some(pos) = text.find("[%timestamp ") {
+                        let rest = &text[pos + 12..];
+                        if let Some(end) = rest.find(']') {
+                            if let Ok(tenths) = rest[..end].trim().parse::<f64>() {
+                                if tenths >= 0.0 {
+                                    found_ts_secs = Some(tenths / 10.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(secs) = found_clk {
+            out.insert(ply, secs);
+            if ply % 2 == 1 {
+                white_clk = Some(secs);
+            } else {
+                black_clk = Some(secs);
+            }
+        } else if let Some(spent) = found_ts_secs {
+            let slot = if ply % 2 == 1 {
+                &mut white_clk
+            } else {
+                &mut black_clk
+            };
+            if let Some(cur) = *slot {
+                let next = (cur - spent).max(0.0) + increment_seconds;
+                *slot = Some(next);
+                out.insert(ply, next);
+            }
+        }
+    }
+    out
+}
+
 /// Aix returns annotation-free PGN with whitespace-delimited move numbers and
 /// SAN, and parentheses for variations. Reinsert annotations without touching
 /// those move numbers (including custom starting positions).
