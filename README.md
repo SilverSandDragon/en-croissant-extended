@@ -22,14 +22,6 @@
 
 En-Croissant is an open-source, cross-platform chess GUI that aims to be powerful, customizable and easy to use.
 En-Croissant-Extended aims to add the chess.com analysis features to En-Croissant.
-Current added features:
--Game review like chess.com
--Spacebar to autoplay best live engine move
--Seperate opening, middlegame and endgame accuracy
-Planned features:
--Move explanation
--Advanced stats tab
--bulk game analysis
 
 ## Features
 
@@ -38,6 +30,14 @@ Planned features:
 - Prepare a repertoire and train it with spaced repetition
 - Simple engine and database installation and management
 - Create, manage and search databases containing millions of games with advanced filtering and fast position search
+
+## Extended Features
+- Game review like chess.com
+- Move explanation
+- Spacebar to play top engine move shortcut
+- Advanced stats tab
+- Chess tactics/motifs detection
+- Learning tab with tools like custom puzzles, opening improver and learn plan
 
 ![Stockfish, Leela Chess Zero, and Komodo analyzing the same position in En Croissant](https://raw.githubusercontent.com/franciscoBSalgueiro/encroisssant-site/master/public/showcase.webp)
 
