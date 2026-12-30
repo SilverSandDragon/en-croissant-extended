@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { makeUci } from "chessops";
+import { isNormal, makeSquare, makeUci } from "chessops";
 import { normalizeMove } from "chessops/chess";
 import type { MoveAnalysis } from "@/bindings";
 import type { TreeStore } from "@/state/store/tree";
@@ -20,6 +20,10 @@ export type ExplainMoveInput = {
   evalBeforeCp: number | null;
   evalAfterCp: number | null;
   mateAfter: number | null;
+  prevCaptureSq?: string | null;
+  prevCapturedPiece?: string | null;
+  bestPvUci?: string | null;
+  oppPvUci?: string | null;
 };
 
 export type ExplainMoveOutput = {
@@ -53,11 +57,47 @@ function scoreToWhiteCp(
   return null;
 }
 
+/** Determine whether `parent.move` (played from `grandparent.fen`) was a capture,
+ *  returning the destination square and captured piece role for recapture/zwischenzug detection. */
+export function extractPrevCapture(
+  grandparent: TreeNode | undefined,
+  parent: TreeNode,
+): { prevCaptureSq: string | null; prevCapturedPiece: string | null } {
+  if (!grandparent || !parent.move) {
+    return { prevCaptureSq: null, prevCapturedPiece: null };
+  }
+  const [gpPos] = positionFromFen(grandparent.fen);
+  if (!gpPos) {
+    return { prevCaptureSq: null, prevCapturedPiece: null };
+  }
+  const norm = normalizeMove(gpPos, parent.move);
+  if (!isNormal(norm)) {
+    return { prevCaptureSq: null, prevCapturedPiece: null };
+  }
+  const victim = gpPos.board.get(norm.to);
+  if (victim && victim.color !== gpPos.turn) {
+    return {
+      prevCaptureSq: makeSquare(norm.to),
+      prevCapturedPiece: victim.role,
+    };
+  }
+  // En passant capture
+  const moverPiece = gpPos.board.get(norm.from);
+  if (moverPiece?.role === "pawn" && gpPos.epSquare === norm.to) {
+    return {
+      prevCaptureSq: makeSquare(norm.to),
+      prevCapturedPiece: "pawn",
+    };
+  }
+  return { prevCaptureSq: null, prevCapturedPiece: null };
+}
+
 export function buildExplainInputs(
   root: TreeNode,
   analysis?: readonly (MoveAnalysis | undefined)[],
 ): ExplainMoveInput[] {
   const inputs: ExplainMoveInput[] = [];
+  let grandparent: TreeNode | undefined;
   let parent: TreeNode = root;
   let node: TreeNode | undefined = root.children[0];
   let ply = 1;
@@ -76,6 +116,7 @@ export function buildExplainInputs(
       (oppBest?.score ?? node.score)?.value.type === "mate"
         ? (oppBest?.score ?? node.score)!.value.value
         : null;
+    const { prevCaptureSq, prevCapturedPiece } = extractPrevCapture(grandparent, parent);
 
     if (node.classification) {
       inputs.push({
@@ -85,16 +126,21 @@ export function buildExplainInputs(
         playedUci,
         playedSan: node.san || playedUci,
         classification: node.classification,
-        bestUci: best?.uciMoves?.[0] ?? null,
-        bestSan: best?.sanMoves?.[0] ?? null,
+        bestUci: best?.uciMoves?.[0] ?? node.bestMove?.uci ?? null,
+        bestSan: best?.sanMoves?.[0] ?? node.bestMove?.san ?? null,
         oppBestUci: oppBest?.uciMoves?.[0] ?? null,
         oppBestSan: oppBest?.sanMoves?.[0] ?? null,
         evalBeforeCp,
         evalAfterCp,
         mateAfter,
+        prevCaptureSq,
+        prevCapturedPiece,
+        bestPvUci: best?.uciMoves?.length ? best.uciMoves.join(" ") : null,
+        oppPvUci: oppBest?.uciMoves?.length ? oppBest.uciMoves.join(" ") : null,
       });
     }
 
+    grandparent = parent;
     parent = node;
     node = node.children[0];
     ply += 1;
@@ -110,9 +156,16 @@ export async function generateAndApplyExplanations(
   const { root, setCommentAtPath } = store.getState();
   // Walk mainline + any graded variations (e.g. alternate moves played live).
   const collected: { path: number[]; input: ExplainMoveInput }[] = [];
-  const walk = (parent: TreeNode, parentPath: number[], isMainline: boolean, ply: number) => {
+  const walk = (
+    grandparent: TreeNode | undefined,
+    parent: TreeNode,
+    parentPath: number[],
+    isMainline: boolean,
+    ply: number,
+  ) => {
     const [beforePos] = positionFromFen(parent.fen);
     if (!beforePos) return;
+    const { prevCaptureSq, prevCapturedPiece } = extractPrevCapture(grandparent, parent);
     parent.children.forEach((child, idx) => {
       if (!child.move) return;
       const childPath = [...parentPath, idx];
@@ -140,20 +193,24 @@ export async function generateAndApplyExplanations(
             playedUci,
             playedSan: child.san || playedUci,
             classification: child.classification,
-            bestUci: best?.uciMoves?.[0] ?? child.liveGrade?.bestUci ?? null,
-            bestSan: best?.sanMoves?.[0] ?? child.liveGrade?.bestSan ?? null,
+            bestUci: best?.uciMoves?.[0] ?? child.bestMove?.uci ?? child.liveGrade?.bestUci ?? null,
+            bestSan: best?.sanMoves?.[0] ?? child.bestMove?.san ?? child.liveGrade?.bestSan ?? null,
             oppBestUci: oppBest?.uciMoves?.[0] ?? null,
             oppBestSan: oppBest?.sanMoves?.[0] ?? null,
             evalBeforeCp,
             evalAfterCp,
             mateAfter,
+            prevCaptureSq,
+            prevCapturedPiece,
+            bestPvUci: best?.uciMoves?.length ? best.uciMoves.join(" ") : null,
+            oppPvUci: oppBest?.uciMoves?.length ? oppBest.uciMoves.join(" ") : null,
           },
         });
       }
-      walk(child, childPath, childIsMain, ply + 1);
+      walk(parent, child, childPath, childIsMain, ply + 1);
     });
   };
-  walk(root, [], true, 1);
+  walk(undefined, root, [], true, 1);
   if (collected.length === 0) return 0;
 
   const outputs = await invoke<ExplainMoveOutput[]>("explain_game_moves", {
@@ -167,7 +224,6 @@ export async function generateAndApplyExplanations(
     const explanation = byIdx.get(i);
     if (!explanation) continue;
     const { path } = collected[i];
-    // Read latest comment from store before merging.
     let node: TreeNode | undefined = store.getState().root;
     for (const seg of path) node = node?.children[seg];
     if (!node) continue;

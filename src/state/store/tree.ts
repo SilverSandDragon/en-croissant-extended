@@ -1,5 +1,5 @@
 import type { DrawShape } from "@lichess-org/chessground/draw";
-import { makeUci, type Move } from "chessops";
+import { isNormal, makeSquare, makeUci, type Move } from "chessops";
 import { normalizeMove } from "chessops/chess";
 import { invoke } from "@tauri-apps/api/core";
 import { makeFen } from "chessops/fen";
@@ -584,6 +584,8 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                     evalBeforeCp: number | null;
                     evalAfterCp: number | null;
                     mateAfter: number | null;
+                    prevCaptureSq: string | null;
+                    prevCapturedPiece: string | null;
                     existingComment: string;
                 } | null;
             } = { payload: null };
@@ -621,8 +623,27 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                             ) {
                                 const parentPath = state.position.slice(0, -1);
                                 const parent = getNodeAtPath(state.root, parentPath);
+                                const gp =
+                                    parentPath.length > 0
+                                        ? getNodeAtPath(state.root, parentPath.slice(0, -1))
+                                        : undefined;
                                 const [beforePos] = parent ? positionFromFen(parent.fen) : [null];
                                 if (parent && beforePos) {
+                                    let prevCaptureSq: string | null = null;
+                                    let prevCapturedPiece: string | null = null;
+                                    if (gp && parent.move) {
+                                        const [gpPos] = positionFromFen(gp.fen);
+                                        if (gpPos) {
+                                            const pNorm = normalizeMove(gpPos, parent.move);
+                                            if (isNormal(pNorm)) {
+                                                const vic = gpPos.board.get(pNorm.to);
+                                                if (vic && vic.color !== gpPos.turn) {
+                                                    prevCaptureSq = makeSquare(pNorm.to);
+                                                    prevCapturedPiece = vic.role;
+                                                }
+                                            }
+                                        }
+                                    }
                                     const playedUci = makeUci(normalizeMove(beforePos, node.move));
                                     const toWhiteCp = (sv: Score["value"]) =>
                                         sv.type === "cp"
@@ -647,6 +668,8 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                                         evalBeforeCp: toWhiteCp(node.liveGrade.beforeScore.value),
                                         evalAfterCp: toWhiteCp(score.value),
                                         mateAfter: score.value.type === "mate" ? score.value.value : null,
+                                        prevCaptureSq,
+                                        prevCapturedPiece,
                                         existingComment: node.comment ?? "",
                                     };
                                 }
@@ -673,6 +696,8 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                             evalBeforeCp: payload.evalBeforeCp,
                             evalAfterCp: payload.evalAfterCp,
                             mateAfter: payload.mateAfter,
+                            prevCaptureSq: payload.prevCaptureSq,
+                            prevCapturedPiece: payload.prevCapturedPiece,
                         },
                     ],
                 })

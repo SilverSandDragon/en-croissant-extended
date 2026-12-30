@@ -48,6 +48,10 @@ pub fn motif_to_lichess_theme(motif: &str) -> Option<&'static str> {
         "advanced_pawn" => Some("advancedPawn"),
         "underpromotion" => Some("underPromotion"),
         "clearance" => Some("clearance"),
+        "deflection" => Some("deflection"),
+        "overloaded_defender" => Some("overloading"),
+        "zwischenzug" => Some("intermezzo"),
+        "discovered_check" => Some("discoveredCheck"),
         _ => None,
     }
 }
@@ -77,6 +81,10 @@ fn motif_label(motif: &str) -> &'static str {
         "advanced_pawn" => "Advanced pawns",
         "underpromotion" => "Underpromotions",
         "clearance" => "Clearance",
+        "deflection" => "Deflection / decoy",
+        "overloaded_defender" => "Overloaded defender",
+        "zwischenzug" => "Zwischenzug",
+        "discovered_check" => "Discovered checks",
         _ => "Other tactics",
     }
 }

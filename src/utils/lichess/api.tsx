@@ -204,9 +204,11 @@ type PositionData = {
 export async function getLichessAccount({
   token,
   username,
+  silent,
 }: {
   token?: string;
   username?: string;
+  silent?: boolean;
 }): Promise<LichessAccount | null> {
   let response: Response;
   if (token) {
@@ -220,12 +222,14 @@ export async function getLichessAccount({
   }
   if (!response.ok) {
     error(`Failed to fetch Lichess account: ${response.status} ${response.url}`);
-    notifications.show({
-      title: "Failed to fetch Lichess account",
-      message: `Could not find account "${username}" on lichess.org`,
-      color: "red",
-      icon: <IconX />,
-    });
+    if (!silent) {
+      notifications.show({
+        title: "Failed to fetch Lichess account",
+        message: `Could not find account "${username}" on lichess.org`,
+        color: "red",
+        icon: <IconX />,
+      });
+    }
     return null;
   }
   return response.json();
@@ -402,7 +406,9 @@ export async function downloadLichess(
 }
 
 export async function getLichessGame(gameId: string): Promise<string> {
-  const response = await fetch(`https://lichess.org/game/export/${gameId.slice(0, 8)}`);
+  const response = await fetch(`https://lichess.org/game/export/${gameId.slice(0, 8)}`, {
+    headers: apiHeaders({ Accept: "application/x-chess-pgn" }),
+  });
   if (!response.ok) {
     throw new Error(`Failed to load lichess game ${gameId} - ${response.statusText}`);
   }

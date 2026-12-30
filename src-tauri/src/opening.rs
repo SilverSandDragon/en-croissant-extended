@@ -106,6 +106,118 @@ pub fn is_book_position(fen: &str) -> bool {
     BOOK_POSITIONS.contains(&key)
 }
 
+fn family_of(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name).trim()
+}
+
+/// Returns `(family_name, default_color, line_count)` across all standard ECO TSV openings.
+pub fn list_eco_opening_families() -> Vec<(String, &'static str, u32)> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for op in OPENINGS.iter() {
+        if op._eco == "Extra" || op._eco == "FRC" {
+            continue;
+        }
+        let Some(ref pgn) = op.pgn else { continue };
+        let ply_cnt = pgn
+            .split_whitespace()
+            .filter(|tok| !tok.ends_with('.'))
+            .count();
+        if ply_cnt >= 4 {
+            *counts.entry(family_of(&op.name).to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut out: Vec<(String, &'static str, u32)> = counts
+        .into_iter()
+        .filter(|(f, c)| !f.is_empty() && *c >= 2)
+        .map(|(fam, count)| {
+            let lower = fam.to_ascii_lowercase();
+            let color = if lower.contains("defense")
+                || lower.contains("defence")
+                || lower.contains("countergambit")
+                || lower.contains("sicilian")
+                || lower.contains("caro-kann")
+                || lower.contains("scandinavian")
+                || lower.contains("pirc")
+                || lower.contains("alekhine")
+                || lower.contains("nimzo")
+                || lower.contains("grünfeld")
+                || lower.contains("grunfeld")
+                || lower.contains("benoni")
+                || lower.contains("benko")
+                || lower.contains("dutch")
+                || lower.contains("budapest")
+                || lower.contains("petrov")
+                || lower.contains("philidor")
+            {
+                "black"
+            } else {
+                "white"
+            };
+            (fam, color, count)
+        })
+        .collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Returns up to `max_lines` substantial, non-redundant `(eco, variation_name, pgn)` lines
+/// for a given ECO opening family (filtering out short prefixes of longer chosen lines).
+pub fn get_eco_lines_for_family(family: &str, max_lines: usize) -> Vec<(String, String, String)> {
+    let target = family.trim();
+    let mut candidates: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    for op in OPENINGS.iter() {
+        if op._eco == "Extra" || op._eco == "FRC" {
+            continue;
+        }
+        if !family_of(&op.name).eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some(ref pgn) = op.pgn else { continue };
+        let sans: Vec<String> = pgn
+            .split_whitespace()
+            .filter(|tok| !tok.ends_with('.'))
+            .map(|s| s.to_string())
+            .collect();
+        if (6..=18).contains(&sans.len()) {
+            candidates.push((op._eco.clone(), op.name.clone(), pgn.clone(), sans));
+        }
+    }
+    // Prefer rich 8..=14 ply mainlines first, while keeping ECO order deterministic.
+    candidates.sort_by_key(|(eco, name, _, sans)| {
+        let ideal_dist = (sans.len() as i32 - 11).abs();
+        let is_main = if name.contains("Main Line")
+            || name.contains("Classical")
+            || name.contains("Normal")
+            || !name.contains(':')
+        {
+            0
+        } else {
+            1
+        };
+        (is_main, ideal_dist, eco.clone(), name.clone())
+    });
+
+    let mut chosen: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    for cand in candidates {
+        // Skip if `cand` is a strict prefix of an already chosen line, or vice versa
+        // (sharing >85% identical moves).
+        let redundant = chosen.iter().any(|(_, _, _, existing)| {
+            let min_len = existing.len().min(cand.3.len());
+            min_len >= 6 && existing[..min_len] == cand.3[..min_len]
+        });
+        if !redundant {
+            chosen.push(cand);
+            if chosen.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|(eco, name, pgn, _)| (eco, name, pgn))
+        .collect()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn search_opening_name(query: String) -> Result<Vec<OutOpening>, Error> {

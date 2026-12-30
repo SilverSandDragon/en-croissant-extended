@@ -59,6 +59,7 @@ import { positionFromFen } from "@/utils/chessops";
 import { getDatabases, query_games, type SuccessDatabaseInfo } from "@/utils/db";
 import { Chessground } from "@/chessground/Chessground";
 import { MoveClassBadge } from "@/components/common/MoveClassMarker";
+import { CategoryIcon } from "./CategoryIcon";
 import type { Key } from "@lichess-org/chessground/types";
 import brilliantStyles from "./BrilliantBoard.module.css";
 
@@ -212,7 +213,11 @@ type TacticalMotif =
   | "greek_gift"
   | "advanced_pawn"
   | "underpromotion"
-  | "clearance";
+  | "clearance"
+  | "deflection"
+  | "overloaded_defender"
+  | "zwischenzug"
+  | "discovered_check";
 
 type MotifStatsRow = {
   motif: TacticalMotif;
@@ -344,6 +349,22 @@ const MOTIF_META: Record<TacticalMotif, { label: string; description: string }> 
     label: "Underpromotions",
     description: "Pawn promotion to a knight, bishop, or rook (=N, =B, =R).",
   },
+  deflection: {
+    label: "Deflection / decoy",
+    description: "Forcing check or sacrifice that lures an enemy defender or king onto a vulnerable square for a 2-move tactical follow-up.",
+  },
+  overloaded_defender: {
+    label: "Overloaded defender",
+    description: "Exploits a single enemy piece tied down to defending two or more attacked targets.",
+  },
+  zwischenzug: {
+    label: "Zwischenzug",
+    description: "Inserts an intermediate check or stronger threat before completing an expected recapture.",
+  },
+  discovered_check: {
+    label: "Discovered checks",
+    description: "Moving a piece uncovers a direct slider check against the enemy king (sub-category of Discoveries).",
+  },
 };
 
 const TACTIC_MAJOR_ORDER: TacticalMotif[] = [
@@ -374,6 +395,10 @@ const TACTIC_SPECIALIZED_ORDER: TacticalMotif[] = [
   "advanced_pawn",
   "underpromotion",
   "clearance",
+  "deflection",
+  "overloaded_defender",
+  "zwischenzug",
+  "discovered_check",
 ];
 
 type OpeningPerformanceRow = {
@@ -565,7 +590,7 @@ function BrilliantPreviewBoard({
             pointerEvents: "none",
           }}
         >
-          <MoveClassBadge classification="brilliant" size={22} />
+          <MoveClassBadge classification="brilliant" size={22} withTooltip={false} bordered />
         </div>
       )}
     </div>
@@ -631,13 +656,13 @@ type TimeStatsSummary = {
 };
 
 const categories = [
-  { id: "overview", label: "Overview", icon: "▦" },
-  { id: "openings", label: "Openings", icon: "📚" },
-  { id: "tactics", label: "Tactics", icon: "🎯" },
-  { id: "strategy", label: "Strategy", icon: "♞" },
-  { id: "endgames", label: "Endgames", icon: "♟" },
-  { id: "time", label: "Time", icon: "⏳" },
-  { id: "brilliant", label: "Brilliant Moves", icon: "‼" },
+  { id: "overview", label: "Overview" },
+  { id: "openings", label: "Openings" },
+  { id: "tactics", label: "Tactics" },
+  { id: "strategy", label: "Strategy" },
+  { id: "endgames", label: "Endgames" },
+  { id: "time", label: "Time" },
+  { id: "brilliant", label: "Brilliant Moves" },
 ] as const;
 
 type CategoryId = (typeof categories)[number]["id"];
@@ -827,7 +852,7 @@ function GradeBadge({ grade }: { grade: StatGrade | null }) {
   return (
     <Tooltip label={grade.label} withArrow>
       <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-        <MoveClassBadge classification={grade.classification} size={22} />
+        <MoveClassBadge classification={grade.classification} size={22} withTooltip={false} />
       </div>
     </Tooltip>
   );
@@ -1261,6 +1286,7 @@ export default function AdvancedStatsPage() {
 
   useEffect(() => {
     if (
+      selected === "overview" ||
       selected === "openings" ||
       selected === "endgames" ||
       selected === "strategy" ||
@@ -1357,6 +1383,71 @@ export default function AdvancedStatsPage() {
       setTacticsComputing(false);
     }
   }
+
+  const autoTacticsKeyRef = useRef<string | null>(null);
+  const autoInsightsKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (
+      !database ||
+      busy ||
+      tacticsComputing ||
+      tacticsLoading ||
+      !tacticsSummary ||
+      tacticsSummary.totalReviewedGames === 0 ||
+      tacticsSummary.pendingGames <= 0
+    ) {
+      return;
+    }
+    const triggerKey = `${database.file}:${tacticsSummary.tacticsRulesVersion}:${tacticsSummary.totalReviewedGames}:${tacticsSummary.pendingGames}`;
+    if (autoTacticsKeyRef.current === triggerKey) return;
+    autoTacticsKeyRef.current = triggerKey;
+    void computeTactics();
+  }, [database, busy, tacticsComputing, tacticsLoading, tacticsSummary]);
+
+  useEffect(() => {
+    if (
+      !database ||
+      busy ||
+      insightsComputing ||
+      insightsLoading ||
+      !insightsSummary ||
+      insightsSummary.totalReviewedGames === 0 ||
+      insightsSummary.pendingGames <= 0
+    ) {
+      return;
+    }
+    const triggerKey = `${database.file}:${insightsSummary.insightsRulesVersion}:${insightsSummary.totalReviewedGames}:${insightsSummary.pendingGames}`;
+    if (autoInsightsKeyRef.current === triggerKey) return;
+    autoInsightsKeyRef.current = triggerKey;
+    void computeInsights();
+  }, [database, busy, insightsComputing, insightsLoading, insightsSummary]);
+
+  useEffect(() => {
+    const onStatsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sourceDatabase?: string | null }>).detail;
+      void mutate();
+      if (!database?.file) return;
+      if (!detail?.sourceDatabase || detail.sourceDatabase === database.file) {
+        void refreshSummary(database.file);
+        void refreshTacticsSummary(database.file);
+        void refreshInsightsSummary(database.file);
+        if (selected === "time") {
+          void refreshTimeSummary(database.file);
+        }
+      }
+    };
+    window.addEventListener("advanced-stats-updated", onStatsUpdated);
+    return () => window.removeEventListener("advanced-stats-updated", onStatsUpdated);
+  }, [
+    database?.file,
+    mutate,
+    refreshInsightsSummary,
+    refreshSummary,
+    refreshTacticsSummary,
+    refreshTimeSummary,
+    selected,
+  ]);
 
   useEffect(() => {
     const unlisten = listen<{
@@ -1522,6 +1613,17 @@ export default function AdvancedStatsPage() {
       if (newlyAnalyzed > 0) {
         await refreshSummary(database.file);
       }
+      if (!cancelRequested.current && (newlyAnalyzed > 0 || skipped > 0)) {
+        setProgress({
+          done: database.game_count,
+          total: database.game_count,
+          state: "calculating tactics & insights",
+        });
+        await Promise.all([computeTactics(), computeInsights()]);
+        if (selected === "time") {
+          await refreshTimeSummary(database.file);
+        }
+      }
       const summaryNote =
         newlyAnalyzed === 0 && skipped > 0
           ? `up to date (${skipped.toLocaleString()} skipped)`
@@ -1589,6 +1691,9 @@ export default function AdvancedStatsPage() {
       }
       if (newlyAnalyzed > 0) {
         await refreshSummary(database.file);
+        if (!cancelRequested.current) {
+          await Promise.all([computeTactics(), computeInsights()]);
+        }
       }
       setProgress({
         done: retryList.length - remaining.length,
@@ -1778,14 +1883,17 @@ export default function AdvancedStatsPage() {
             active={selected === category.id}
             label={category.label}
             leftSection={
-              <Text
-                w={22}
-                ta="center"
-                lh={1}
-                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+              <span
+                style={{
+                  width: 22,
+                  height: 22,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
               >
-                {category.icon}
-              </Text>
+                <CategoryIcon id={category.id} size={20} />
+              </span>
             }
             onClick={() => setSelected(category.id)}
           />
@@ -2030,9 +2138,10 @@ export default function AdvancedStatsPage() {
               {selected === "overview" ? (
                 "Advanced Stats"
               ) : (
-                <>
-                  {current.icon} {current.label}
-                </>
+                <Group gap={10} align="center" component="span" style={{ display: "inline-flex" }}>
+                  <CategoryIcon id={current.id} size={26} />
+                  <span>{current.label}</span>
+                </Group>
               )}
             </Title>
             {selected === "overview" && summary && summary.overall.combined.accuracy != null && (
@@ -2486,7 +2595,7 @@ export default function AdvancedStatsPage() {
 
               <Alert icon={<IconInfoCircle size={16} />} color="gray" variant="light">
                 Tactical motifs are deterministic heuristic estimates computed from saved Stockfish
-                evaluations and best moves (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 2}`).
+                evaluations and principal variations (`Tactics v{tacticsSummary?.tacticsRulesVersion ?? 3}`).
                 Found conversion = found / (found + missed).
               </Alert>
             </Stack>

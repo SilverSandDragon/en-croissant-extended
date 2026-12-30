@@ -19,20 +19,18 @@ import {
   IconRefresh,
   IconTrash,
 } from "@tabler/icons-react";
-import { basename } from "@tauri-apps/api/path";
-import { resolve } from "@tauri-apps/api/path";
-import { info } from "@tauri-apps/plugin-log";
-import { useAtom } from "jotai";
+import { useAtomValue } from "jotai";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { DatabaseInfo } from "@/bindings";
-import { commands, events } from "@/bindings";
-import { databaseConversionStateAtom, storedDatabasesDirAtom } from "@/state/atoms";
-import { downloadChessCom } from "@/utils/chess.com/api";
-import { getDatabases, query_games } from "@/utils/db";
+import { events } from "@/bindings";
+import {
+  accountSyncStateAtom,
+  makeAccountKey,
+  syncAllAccountsAndAnalyze,
+} from "@/utils/accountSync";
+import { getDatabases } from "@/utils/db";
 import { capitalize } from "@/utils/format";
-import { downloadLichess } from "@/utils/lichess/api";
-import { unwrap } from "@/utils/unwrap";
 import LichessLogo from "./LichessLogo";
 
 interface AccountCardProps {
@@ -60,7 +58,6 @@ export function AccountCard({
   total,
   stats,
   logout,
-  reload,
   setDatabases,
   token,
 }: AccountCardProps) {
@@ -98,42 +95,10 @@ export function AccountCard({
   });
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
-  const [databaseDir] = useAtom(storedDatabasesDirAtom);
-  const [, setConversionState] = useAtom(databaseConversionStateAtom);
-
-  async function convert(filepath: string, timestamp: number | null) {
-    info(`converting ${filepath} ${timestamp}`);
-    const filename = title + (type === "lichess" ? " Lichess" : " Chess.com");
-    const dbPath = await resolve(
-      databaseDir,
-      `${filepath
-        .split(/(\\|\/)/g)
-        .pop()
-        ?.replace(".pgn", ".duckdb")}`,
-    );
-    const sourceFileName = await basename(filepath);
-    setConversionState((prev) => ({
-      ...prev,
-      inProgress: true,
-      targetDatabasePath: dbPath,
-      targetDatabaseTitle: filename,
-      sourceFileName,
-    }));
-    unwrap(
-      await commands.convertPgn(
-        [filepath],
-        dbPath,
-        timestamp ? timestamp / 1000 : null,
-        filename,
-        null,
-      ),
-    );
-    events.progressEvent.emit({
-      id: `${type}_${title}`,
-      progress: 100,
-      finished: true,
-    });
-  }
+  const syncState = useAtomValue(accountSyncStateAtom);
+  const accountKey = makeAccountKey(type, title);
+  const isAccountSyncing = syncState.running && syncState.accountKey === accountKey;
+  const isBusy = loading || isAccountSyncing;
 
   useEffect(() => {
     const unlisten = events.progressEvent.listen(async (e) => {
@@ -150,31 +115,10 @@ export function AccountCard({
     return () => {
       unlisten.then((f) => f());
     };
-  }, [setDatabases]);
+  }, [setDatabases, title, type]);
 
   const downloadedGames = database?.type === "success" ? database.game_count : 0;
   const effectiveTotal = Math.max(total, downloadedGames);
-  const percentage =
-    effectiveTotal === 0 ? "0.00" : ((downloadedGames / effectiveTotal) * 100).toFixed(2);
-
-  async function getLastGameDate({ database }: { database: DatabaseInfo }) {
-    const games = await query_games(database.file, {
-      options: {
-        page: 1,
-        pageSize: 1,
-        sort: "date",
-        direction: "desc",
-        skipCount: false,
-      },
-    });
-    if (games.count! > 0 && games.data[0].date && games.data[0].time) {
-      const [year, month, day] = games.data[0].date.split(".").map(Number);
-      const [hour, minute, second] = games.data[0].time.split(":").map(Number);
-      const d = Date.UTC(year, month - 1, day, hour, minute, second);
-      return d;
-    }
-    return null;
-  }
 
   return (
     <Card withBorder radius="md" padding="lg">
@@ -198,50 +142,34 @@ export function AccountCard({
             )}
           </Group>
           <Group gap={4}>
-            <Tooltip label={t("Home.Accounts.UpdateStats")}>
-              <ActionIcon variant="subtle" color="gray" onClick={() => reload()}>
-                <IconRefresh size="1rem" />
-              </ActionIcon>
-            </Tooltip>
-            <Tooltip label={t("Home.Accounts.DownloadGames")}>
+            <Tooltip label={`${t("Home.Accounts.UpdateStats")} & Auto-Analyze`}>
               <ActionIcon
                 variant="subtle"
                 color="gray"
-                loading={loading}
-                disabled={loading}
+                loading={isBusy}
+                disabled={isBusy}
+                onClick={() =>
+                  void syncAllAccountsAndAnalyze({
+                    forceDownload: false,
+                    targetAccountKey: accountKey,
+                  }).then(async () => setDatabases(await getDatabases()))
+                }
+              >
+                <IconRefresh size="1rem" />
+              </ActionIcon>
+            </Tooltip>
+            <Tooltip label={`${t("Home.Accounts.DownloadGames")} & Calculate Tactics`}>
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                loading={isBusy}
+                disabled={isBusy}
                 onClick={async () => {
-                  setLoading(true);
-                  const lastGameDate = database ? await getLastGameDate({ database }) : null;
-                  if (type === "lichess") {
-                    await downloadLichess(
-                      title,
-                      lastGameDate,
-                      total - downloadedGames,
-                      setProgress,
-                      token,
-                    );
-                  } else {
-                    await downloadChessCom(title, lastGameDate);
-                  }
-                  const p = await resolve(databaseDir, `${title}_${type}.pgn`);
-                  try {
-                    await convert(p, lastGameDate);
-                    const dbPath = p.replace(".pgn", ".duckdb");
-                    await commands.deleteEmptyGames(dbPath);
-                  } catch (e) {
-                    console.error(e);
-                  } finally {
-                    setConversionState((prev) => ({
-                      ...prev,
-                      inProgress: false,
-                      totalGames: 0,
-                      elapsedSeconds: 0,
-                      targetDatabasePath: null,
-                      targetDatabaseTitle: null,
-                      sourceFileName: null,
-                    }));
-                  }
-                  setLoading(false);
+                  await syncAllAccountsAndAnalyze({
+                    forceDownload: true,
+                    targetAccountKey: accountKey,
+                  });
+                  setDatabases(await getDatabases());
                 }}
               >
                 <IconDownload size="1rem" />
@@ -273,11 +201,16 @@ export function AccountCard({
             </Text>
           </Group>
           <Progress
-            value={loading ? 100 : (downloadedGames / effectiveTotal) * 100}
+            value={isBusy ? 100 : effectiveTotal > 0 ? (downloadedGames / effectiveTotal) * 100 : 0}
             size="sm"
-            striped={loading}
-            animated={loading}
+            striped={isBusy}
+            animated={isBusy}
           />
+          {isAccountSyncing && syncState.message && (
+            <Text size="xs" c="violet.3" fw={500}>
+              {syncState.message}
+            </Text>
+          )}
           <Group justify="space-between" mt={4}>
             <Text size="xs" c="dimmed">
               {t("Home.Accounts.LastUpdate", {

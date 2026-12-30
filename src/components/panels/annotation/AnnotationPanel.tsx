@@ -52,15 +52,22 @@ const ClassButton = memo(function ClassButton({
         variant={isActive ? "light" : "default"}
         color={isActive ? info.color : "gray"}
         size="lg"
+        radius="md"
         aria-label={info.label}
         aria-pressed={isActive}
-        style={
-          isActive
-            ? { borderColor: info.background, boxShadow: `0 0 0 1px ${info.background}` }
-            : undefined
-        }
+        style={{
+          height: 36,
+          transition: "transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease",
+          ...(isActive
+            ? {
+                background: `color-mix(in srgb, ${info.background} 20%, transparent)`,
+                borderColor: info.background,
+                boxShadow: `0 0 0 1px ${info.background}, 0 2px 8px color-mix(in srgb, ${info.background} 26%, transparent)`,
+              }
+            : undefined),
+        }}
       >
-        <MoveClassBadge classification={classification} size={18} />
+        <MoveClassBadge classification={classification} size={22} withTooltip={false} />
       </ActionIcon>
     </Tooltip>
   );

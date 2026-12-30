@@ -9,9 +9,10 @@ import { ChildNode, defaultGame, makePgn, type PgnNodeData } from "chessops/pgn"
 import { makeSan } from "chessops/san";
 import { z } from "zod";
 import { events } from "@/bindings";
+import { positionFromFen } from "@/utils/chessops";
 import { apiHeaders } from "@/utils/http";
 import { getDatabasesDir } from "../directories";
-import { chesscomGamePath } from "../gameUrl";
+import { extractChesscomGameRef } from "../gameUrl";
 import { decodeTCN } from "./tcn";
 
 const baseURL = "https://api.chess.com";
@@ -64,17 +65,22 @@ const ChessComGames = z.object({
   ),
 });
 
-export async function getChessComAccount(player: string): Promise<ChessComStats | null> {
+export async function getChessComAccount(
+  player: string,
+  options?: { silent?: boolean },
+): Promise<ChessComStats | null> {
   const url = `${baseURL}/pub/player/${player.toLowerCase()}/stats`;
   const response = await fetch(url, { headers: apiHeaders(), method: "GET" });
   if (!response.ok) {
     error(`Failed to fetch Chess.com account: ${response.status} ${response.url}`);
-    notifications.show({
-      title: "Failed to fetch Chess.com account",
-      message: `Could not find account "${player}" on chess.com`,
-      color: "red",
-      icon: <IconX />,
-    });
+    if (!options?.silent) {
+      notifications.show({
+        title: "Failed to fetch Chess.com account",
+        message: `Could not find account "${player}" on chess.com`,
+        color: "red",
+        icon: <IconX />,
+      });
+    }
     return null;
   }
   const data = await response.json();
@@ -83,12 +89,14 @@ export async function getChessComAccount(player: string): Promise<ChessComStats 
     error(
       `Invalid response for Chess.com account: ${response.status} ${response.url}\n${stats.error}`,
     );
-    notifications.show({
-      title: "Failed to fetch Chess.com account",
-      message: `Invalid response for "${player}" on chess.com`,
-      color: "red",
-      icon: <IconX />,
-    });
+    if (!options?.silent) {
+      notifications.show({
+        title: "Failed to fetch Chess.com account",
+        message: `Invalid response for "${player}" on chess.com`,
+        color: "red",
+        icon: <IconX />,
+      });
+    }
     return null;
   }
   return stats.data;
@@ -106,7 +114,7 @@ export async function downloadChessCom(player: string, timestamp: number | null)
   const archives = await getGameArchives(player);
   const file = await resolve(await getDatabasesDir(), `${player}_chesscom.pgn`);
   info(`Found ${archives.archives.length} archives for ${player}`);
-  writeTextFile(file, "", {
+  await writeTextFile(file, "", {
     append: false,
   });
   const filteredArchives = archives.archives.filter((archive) => {
@@ -134,9 +142,15 @@ export async function downloadChessCom(player: string, timestamp: number | null)
       return;
     }
 
-    writeTextFile(file, games.data.games.map((g) => g.pgn).join("\n"), {
-      append: true,
-    });
+    const pgnChunk = games.data.games
+      .map((g) => g.pgn?.trim())
+      .filter((p): p is string => Boolean(p))
+      .join("\n\n");
+    if (pgnChunk.length > 0) {
+      await writeTextFile(file, `${pgnChunk}\n\n`, {
+        append: true,
+      });
+    }
     events.progressEvent.emit({
       finished: false,
       id: `chesscom_${player}`,
@@ -153,15 +167,15 @@ export async function downloadChessCom(player: string, timestamp: number | null)
 const chessComGameSchema = z.object({
   game: z.object({
     moveList: z.string(),
-    pgnHeaders: z.record(z.string(), z.union([z.string(), z.number()])),
+    pgnHeaders: z.record(z.string(), z.unknown()),
   }),
 });
 
 export async function getChesscomGame(gameURL: string) {
-  const match = new URL(gameURL).pathname.match(chesscomGamePath);
+  const ref = extractChesscomGameRef(gameURL);
 
-  if (!match) {
-    const eventRegex = /chess.com\/events/;
+  if (!ref) {
+    const eventRegex = /chess\.com\/events/;
     if (gameURL.match(eventRegex)) {
       error(`Event URLs are not supported: ${gameURL}`);
       notifications.show({
@@ -183,16 +197,22 @@ export async function getChesscomGame(gameURL: string) {
     return null;
   }
 
-  const gameType = match[1] || "live";
-  const gameId = match[2];
+  const candidateTypes: ("live" | "daily")[] = ref.explicitType
+    ? [ref.gameType]
+    : [ref.gameType, ref.gameType === "live" ? "daily" : "live"];
 
-  const response = await fetch(`https://www.chess.com/callback/${gameType}/game/${gameId}`, {
-    headers: apiHeaders(),
-    method: "GET",
-  });
+  let response: Response | null = null;
+  for (const candidateType of candidateTypes) {
+    const res = await fetch(`https://www.chess.com/callback/${candidateType}/game/${ref.gameId}`, {
+      headers: apiHeaders({ Accept: "application/json" }),
+      method: "GET",
+    });
+    response = res;
+    if (res.ok) break;
+  }
 
-  if (!response.ok) {
-    error(`Failed to fetch Chess.com game: ${response.status} ${response.url}`);
+  if (!response || !response.ok) {
+    error(`Failed to fetch Chess.com game: ${response?.status} ${response?.url}`);
     notifications.show({
       title: "Failed to fetch Chess.com game",
       message: `Could not find game "${gameURL}" on chess.com`,
@@ -218,15 +238,27 @@ export async function getChesscomGame(gameURL: string) {
   }
 
   const moveList = gameData.data.game.moveList;
-  const pgnHeaders = gameData.data.game.pgnHeaders;
+  const rawHeaders = gameData.data.game.pgnHeaders;
+  const stringHeaders: [string, string][] = [];
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (v !== null && v !== undefined) {
+      stringHeaders.push([k, String(v)]);
+    }
+  }
   const moves = moveList.match(/.{1,2}/g);
   if (!moves) {
-    return "";
+    return makePgn(defaultGame<PgnNodeData>(() => new Map(stringHeaders)));
   }
-  const game = defaultGame<PgnNodeData>(
-    () => new Map(Object.entries(pgnHeaders).map(([k, v]) => [k, v.toString()])),
-  );
-  const chess = Chess.default();
+  const headerMap = new Map(stringHeaders);
+  const game = defaultGame<PgnNodeData>(() => new Map(stringHeaders));
+  let chess = Chess.default();
+  const initialFen = headerMap.get("FEN");
+  if (initialFen) {
+    const [customPos] = positionFromFen(initialFen);
+    if (customPos) {
+      chess = customPos;
+    }
+  }
 
   let lastNode = game.moves;
   for (const move of moves) {

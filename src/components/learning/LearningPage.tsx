@@ -54,6 +54,7 @@ import { getPuzzleDatabases } from "@/utils/puzzles";
 import type { Session } from "@/utils/session";
 import { createTab } from "@/utils/tabs";
 import { InteractiveChessBoard, uciArrowShape } from "./InteractiveChessBoard";
+import { OpeningCourseTrainer } from "./OpeningCourseTrainer";
 
 interface LearningMotifWeakness {
   motif: string;
@@ -187,6 +188,10 @@ const MOTIF_FILTER_OPTIONS = [
   { value: "weak_back_rank", label: "Weak back rank" },
   { value: "x_ray", label: "X-rays" },
   { value: "interference", label: "Interference" },
+  { value: "deflection", label: "Deflection / decoy" },
+  { value: "overloaded_defender", label: "Overloaded defender" },
+  { value: "zwischenzug", label: "Zwischenzug" },
+  { value: "discovered_check", label: "Discovered checks" },
 ];
 
 const LICHESS_THEME_OPTIONS = [
@@ -209,6 +214,10 @@ const LICHESS_THEME_OPTIONS = [
   { value: "advancedPawn", label: "Advanced pawn" },
   { value: "underPromotion", label: "Underpromotion" },
   { value: "clearance", label: "Clearance" },
+  { value: "deflection", label: "Deflection" },
+  { value: "overloading", label: "Overloaded defender" },
+  { value: "intermezzo", label: "Zwischenzug (Intermezzo)" },
+  { value: "discoveredCheck", label: "Discovered check" },
 ];
 
 function getLast30DaysRange(): { startDate: string; endDate: string } {
@@ -647,6 +656,13 @@ export default function LearningPage() {
   };
 
   // --- Opening Practicer state ---
+  const [openingMode, setOpeningMode] = useState<"courses" | "deviations">(
+    () =>
+      localStorage.getItem("learning-opening-mode") === "deviations"
+        ? "deviations"
+        : "courses",
+  );
+  const [courseJumpFamily, setCourseJumpFamily] = useState<string | null>(null);
   const [selectedOpenings, setSelectedOpenings] = useState<string[]>(() =>
     loadJsonArray("learning-selected-openings"),
   );
@@ -761,6 +777,8 @@ export default function LearningPage() {
         setSelectedOpenings(updated);
         localStorage.setItem("learning-selected-openings", JSON.stringify(updated));
       }
+      setOpeningMode("deviations");
+      localStorage.setItem("learning-opening-mode", "deviations");
       setActiveSubTab("openings");
     } else if (rec.actionKind === "endgames") {
       void navigate({ to: "/advanced-stats" });
@@ -1028,6 +1046,20 @@ export default function LearningPage() {
                                     }}
                                   >
                                     Lichess {rec.lichessTheme}
+                                  </Button>
+                                )}
+                                {rec.actionKind === "opening_practice" && rec.actionTarget && (
+                                  <Button
+                                    size="xs"
+                                    variant="subtle"
+                                    onClick={() => {
+                                      setCourseJumpFamily(rec.actionTarget);
+                                      setOpeningMode("courses");
+                                      localStorage.setItem("learning-opening-mode", "courses");
+                                      setActiveSubTab("openings");
+                                    }}
+                                  >
+                                    Learn course
                                   </Button>
                                 )}
                               </Group>
@@ -1451,6 +1483,30 @@ export default function LearningPage() {
           {/* ======================== OPENING PRACTICER ======================== */}
           <Tabs.Panel value="openings" pt="md">
             <Stack gap="md">
+              <Group justify="space-between" wrap="wrap" gap="sm">
+                <SegmentedControl
+                  value={openingMode}
+                  onChange={(v) => {
+                    const next = v as "courses" | "deviations";
+                    setOpeningMode(next);
+                    localStorage.setItem("learning-opening-mode", next);
+                  }}
+                  data={[
+                    { value: "courses", label: "Learn & Memorize Openings" },
+                    { value: "deviations", label: "Fix My Game Deviations" },
+                  ]}
+                />
+                <Text size="xs" c="dimmed">
+                  {openingMode === "courses"
+                    ? "Step 1: Coach explains each move with arrows · Step 2: Recall the line from memory twice"
+                    : "Drill the exact positions where you left book or erred in your own games"}
+                </Text>
+              </Group>
+
+              {openingMode === "courses" ? (
+                <OpeningCourseTrainer initialFamily={courseJumpFamily} />
+              ) : (
+                <>
               <Paper withBorder p="md" radius="md">
                 <Group justify="space-between" align="flex-end" wrap="wrap" gap="sm">
                   <Group style={{ flex: 1, minWidth: 280 }} align="flex-end" gap="xs">
@@ -1697,6 +1753,8 @@ export default function LearningPage() {
               <Text size="xs" c="dimmed">
                 Tip: Opening lines are extracted from your reviewed games in advanced-stats.sqlite. Positions where you left book or lost ≥0.80 pawns are grouped by exact board position and ranked by how often you reached them.
               </Text>
+                </>
+              )}
             </Stack>
           </Tabs.Panel>
         </Tabs>

@@ -1,9 +1,10 @@
-//! Stage 4 tactical motif detectors and versioned aggregation.
+//! Tactical motif detectors (Tactics v3) and versioned aggregation.
 //!
 //! Every motif detector is pure, deterministic, and independently unit-testable
-//! using `shakmaty` positions and UCI moves. Results are heuristic estimates
-//! derived from saved engine evaluations and principal variations; they never
-//! modify `reviewed_plies` or re-run Stockfish.
+//! using `shakmaty` positions, legal Static Exchange Evaluation (SEE), recapture
+//! context, and optional multi-ply principal-variation (`pv_uci`) lookahead.
+//! Results are heuristic estimates derived from saved engine evaluations and PVs;
+//! they never modify `reviewed_plies` or re-run Stockfish.
 
 use crate::advanced_stats_metrics::{
     move_cp_loss, normalize_score_for_color, win_chance, PlyEvalRecord,
@@ -11,18 +12,20 @@ use crate::advanced_stats_metrics::{
 use crate::engine::parse_fen_to_position;
 use serde::Serialize;
 use shakmaty::{
-    uci::UciMove, Bitboard, Chess, Color, File, Move, Position, Rank, Role, Square,
+    uci::UciMove, Bitboard, CastlingMode, Chess, Color, EnPassantMode, File, FromSetup, Move,
+    Position, Rank, Role, Square,
 };
 use specta::Type;
 use std::collections::BTreeMap;
 
 /// Bumped whenever tactical motif definitions or thresholds change.
 /// Changing this only refreshes derived `tactics_events`; `reviewed_plies` stay valid.
-/// v2: adds major motifs (skewer, double_check, weak_back_rank, x_ray, interference)
-/// plus specialized sub-motifs for move explanations & learning plans (pawn_fork,
-/// absolute_pin, relative_pin, cross_pin, battery, two_rooks_on_7th, f2_f7_weakness,
-/// greek_gift, advanced_pawn, underpromotion, clearance).
-pub const TACTICS_RULES_VERSION: i64 = 2;
+/// v3: upgrades all detectors with legal Static Exchange Evaluation (SEE, respecting
+/// pinned defenders and multi-attacker chains), filters routine recaptures out of
+/// `free_piece`, excludes dead blocked-pawn pins, adds 2-ply legal trap verification,
+/// adds 3-ply PV combination lookahead, and adds specialized `deflection`,
+/// `overloaded_defender`, `zwischenzug`, and `discovered_check` detectors (28 motifs).
+pub const TACTICS_RULES_VERSION: i64 = 3;
 
 /// Maximum centipawn loss allowed for a played move to still count as "found".
 const FOUND_MAX_CP_LOSS: f64 = 60.0;
@@ -69,10 +72,14 @@ pub enum TacticalMotif {
     AdvancedPawn,
     Underpromotion,
     Clearance,
+    Deflection,
+    OverloadedDefender,
+    Zwischenzug,
+    DiscoveredCheck,
 }
 
 impl TacticalMotif {
-    pub const ALL: [TacticalMotif; 24] = [
+    pub const ALL: [TacticalMotif; 28] = [
         Self::Checkmate,
         Self::Fork,
         Self::Pin,
@@ -97,6 +104,10 @@ impl TacticalMotif {
         Self::AdvancedPawn,
         Self::Underpromotion,
         Self::Clearance,
+        Self::Deflection,
+        Self::OverloadedDefender,
+        Self::Zwischenzug,
+        Self::DiscoveredCheck,
     ];
 
     pub fn is_major(self) -> bool {
@@ -144,6 +155,10 @@ impl TacticalMotif {
             Self::AdvancedPawn => "advanced_pawn",
             Self::Underpromotion => "underpromotion",
             Self::Clearance => "clearance",
+            Self::Deflection => "deflection",
+            Self::OverloadedDefender => "overloaded_defender",
+            Self::Zwischenzug => "zwischenzug",
+            Self::DiscoveredCheck => "discovered_check",
         }
     }
 
@@ -173,6 +188,10 @@ impl TacticalMotif {
             "advanced_pawn" => Some(Self::AdvancedPawn),
             "underpromotion" => Some(Self::Underpromotion),
             "clearance" => Some(Self::Clearance),
+            "deflection" => Some(Self::Deflection),
+            "overloaded_defender" => Some(Self::OverloadedDefender),
+            "zwischenzug" => Some(Self::Zwischenzug),
+            "discovered_check" => Some(Self::DiscoveredCheck),
             _ => None,
         }
     }
@@ -212,6 +231,7 @@ pub struct TacticsPlyInput {
     pub fen: String,
     pub played_uci: Option<String>,
     pub best_uci: Option<String>,
+    pub pv_uci: Option<String>,
     pub eval_cp: Option<i32>,
     pub mate_in: Option<i32>,
 }
@@ -225,6 +245,15 @@ impl From<&TacticsPlyInput> for PlyEvalRecord {
             mate_in: value.mate_in,
         }
     }
+}
+
+/// Optional context from the preceding ply and engine PV line to eliminate
+/// recapture false-positives and unlock multi-ply tactical combinations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveTacticContext<'a> {
+    pub prev_capture_sq: Option<Square>,
+    pub prev_captured_val: i32,
+    pub pv_uci: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -263,7 +292,7 @@ pub struct TacticsSummary {
     pub motifs: Vec<MotifStatsRow>,
 }
 
-fn role_value(role: Role) -> i32 {
+pub(crate) fn role_value(role: Role) -> i32 {
     match role {
         Role::Pawn => 1,
         Role::Knight => 3,
@@ -274,16 +303,16 @@ fn role_value(role: Role) -> i32 {
     }
 }
 
-fn is_slider(role: Role) -> bool {
+pub(crate) fn is_slider(role: Role) -> bool {
     matches!(role, Role::Bishop | Role::Rook | Role::Queen)
 }
 
-fn parse_uci_move(pos: &Chess, uci_str: &str) -> Option<Move> {
+pub(crate) fn parse_uci_move(pos: &Chess, uci_str: &str) -> Option<Move> {
     let uci = UciMove::from_ascii(uci_str.as_bytes()).ok()?;
     uci.to_move(pos).ok()
 }
 
-fn attackers_of(pos: &Chess, square: Square, by_color: Color) -> Bitboard {
+pub(crate) fn attackers_of(pos: &Chess, square: Square, by_color: Color) -> Bitboard {
     pos.board()
         .attacks_to(square, by_color, pos.board().occupied())
 }
@@ -296,53 +325,110 @@ fn lowest_attacker_value(pos: &Chess, square: Square, by_color: Color) -> Option
         .min()
 }
 
-/// True if `piece_sq` (occupied by `mover`) is NOT trivially hanging to a cheaper piece
-/// or left undefended while attacked by `mover.other()`.
-fn is_piece_safe(pos: &Chess, piece_sq: Square, mover: Color) -> bool {
-    let Some(piece) = pos.board().piece_at(piece_sq) else {
-        return true;
+/// Legal Static Exchange Evaluation (SEE) on `target` for `pos.turn()`.
+/// Uses `pos.legal_moves()` so pinned defenders and illegal king captures are
+/// automatically excluded, and multi-attacker chains (2 vs 1) are resolved accurately.
+pub fn see_gain_for_turn(pos: &Chess, target: Square) -> i32 {
+    let Some(victim) = pos.board().piece_at(target) else {
+        return 0;
     };
-    let enemy = mover.other();
-    let enemy_attackers = attackers_of(pos, piece_sq, enemy);
-    if enemy_attackers.is_empty() {
-        return true;
+    if victim.role == Role::King || victim.color == pos.turn() {
+        return 0;
     }
-    let my_val = role_value(piece.role);
-    if let Some(min_enemy) = lowest_attacker_value(pos, piece_sq, enemy) {
-        if min_enemy < my_val {
-            return false;
-        }
+    // Fast pre-check: if no raw pseudo-legal attacker exists, no legal capture exists.
+    if attackers_of(pos, target, pos.turn()).is_empty() && victim.role != Role::Pawn {
+        return 0;
     }
-    // Attacked by equal or higher-value enemy: safe only if defended.
-    !attackers_of(pos, piece_sq, mover).is_empty()
+    let legal = pos.legal_moves();
+    let best_capture = legal
+        .iter()
+        .copied()
+        .filter(|m| m.to() == target && m.is_capture())
+        .min_by_key(|m| role_value(m.role()));
+    let Some(mv) = best_capture else {
+        return 0;
+    };
+    let gained = role_value(victim.role)
+        + mv.promotion()
+            .map(|p| role_value(p) - role_value(Role::Pawn))
+            .unwrap_or(0);
+    let mut next = pos.clone();
+    next.play_unchecked(mv);
+    (gained - see_gain_for_turn(&next, target)).max(0)
 }
 
-/// Check if a square is currently hanging for `defender`: attacked by `defender.other()`
-/// and either undefended or attacked by a strictly lower-value piece.
-fn is_square_hanging_or_losing(pos: &Chess, sq: Square, defender: Color) -> bool {
+/// Flip side-to-move when legal (i.e. when the new non-moving side's king is not currently in check)
+/// so we can evaluate `by_color`'s immediate legal SEE threat on any enemy square.
+pub(crate) fn position_with_turn(pos: &Chess, desired_turn: Color) -> Option<Chess> {
+    if pos.turn() == desired_turn {
+        return Some(pos.clone());
+    }
+    if pos.is_check() {
+        return None;
+    }
+    let mut setup = pos.to_setup(EnPassantMode::Legal);
+    setup.turn = desired_turn;
+    setup.ep_square = None;
+    Chess::from_setup(setup, CastlingMode::Standard).ok()
+}
+
+/// Maximum net material `by_color` could win by initiating captures on `target` right now.
+pub fn see_threat_by(pos: &Chess, target: Square, by_color: Color) -> i32 {
+    if let Some(turned) = position_with_turn(pos, by_color) {
+        return see_gain_for_turn(&turned, target);
+    }
+    // Fallback when `pos.is_check()` prevents flipping turn: pseudo-legal lowest-attacker check.
+    let Some(victim) = pos.board().piece_at(target) else {
+        return 0;
+    };
+    if victim.color == by_color || victim.role == Role::King {
+        return 0;
+    }
+    let atk = attackers_of(pos, target, by_color);
+    if atk.is_empty() {
+        return 0;
+    }
+    let def = attackers_of(pos, target, victim.color);
+    if def.is_empty() {
+        return role_value(victim.role);
+    }
+    if let Some(min_atk) = lowest_attacker_value(pos, target, by_color) {
+        (role_value(victim.role) - min_atk).max(0)
+    } else {
+        0
+    }
+}
+
+/// True if `piece_sq` (occupied by `mover` right after `mover`'s move, so `after.turn() == mover.other()`)
+/// cannot be profitably captured by the opponent via legal SEE.
+pub(crate) fn is_piece_safe(after: &Chess, piece_sq: Square, mover: Color) -> bool {
+    let Some(piece) = after.board().piece_at(piece_sq) else {
+        return true;
+    };
+    if piece.color != mover {
+        return true;
+    }
+    if after.turn() == mover.other() {
+        see_gain_for_turn(after, piece_sq) == 0
+    } else {
+        see_threat_by(after, piece_sq, mover.other()) == 0
+    }
+}
+
+/// True if `sq` (occupied by `defender`) is currently hanging or losing material (>= `min_gain`)
+/// to `defender.other()` via legal SEE.
+pub(crate) fn is_square_losing_see(pos: &Chess, sq: Square, defender: Color, min_gain: i32) -> bool {
     let Some(piece) = pos.board().piece_at(sq) else {
         return false;
     };
     if piece.color != defender || piece.role == Role::King {
         return false;
     }
-    let attacker = defender.other();
-    let atk = attackers_of(pos, sq, attacker);
-    if atk.is_empty() {
-        return false;
-    }
-    let def = attackers_of(pos, sq, defender);
-    if def.is_empty() {
-        return true;
-    }
-    if let Some(min_atk) = lowest_attacker_value(pos, sq, attacker) {
-        return min_atk < role_value(piece.role);
-    }
-    false
+    see_threat_by(pos, sq, defender.other()) >= min_gain
 }
 
 /// Unit step `(df, dr)` between two squares if they share a rank, file, or diagonal.
-fn ray_direction(from: Square, to: Square) -> Option<(i32, i32)> {
+pub(crate) fn ray_direction(from: Square, to: Square) -> Option<(i32, i32)> {
     let df = to.file() as i32 - from.file() as i32;
     let dr = to.rank() as i32 - from.rank() as i32;
     if df == 0 && dr == 0 {
@@ -360,7 +446,7 @@ fn ray_direction(from: Square, to: Square) -> Option<(i32, i32)> {
     None
 }
 
-fn slider_can_move_dir(role: Role, df: i32, dr: i32) -> bool {
+pub(crate) fn slider_can_move_dir(role: Role, df: i32, dr: i32) -> bool {
     match role {
         Role::Rook => df == 0 || dr == 0,
         Role::Bishop => df.abs() == dr.abs(),
@@ -369,7 +455,7 @@ fn slider_can_move_dir(role: Role, df: i32, dr: i32) -> bool {
     }
 }
 
-fn step_square(sq: Square, df: i32, dr: i32) -> Option<Square> {
+pub(crate) fn step_square(sq: Square, df: i32, dr: i32) -> Option<Square> {
     let nf = sq.file() as i32 + df;
     let nr = sq.rank() as i32 + dr;
     if (0..8).contains(&nf) && (0..8).contains(&nr) {
@@ -383,7 +469,7 @@ fn step_square(sq: Square, df: i32, dr: i32) -> Option<Square> {
 }
 
 /// First occupied square beyond `start` in direction `(df, dr)`.
-fn first_piece_on_ray(pos: &Chess, start: Square, df: i32, dr: i32) -> Option<Square> {
+pub(crate) fn first_piece_on_ray(pos: &Chess, start: Square, df: i32, dr: i32) -> Option<Square> {
     let board = pos.board();
     let mut cur = step_square(start, df, dr);
     while let Some(sq) = cur {
@@ -395,13 +481,31 @@ fn first_piece_on_ray(pos: &Chess, start: Square, df: i32, dr: i32) -> Option<Sq
     None
 }
 
+pub(crate) fn slider_dirs(role: Role) -> &'static [(i32, i32)] {
+    match role {
+        Role::Bishop => &[(1, 1), (1, -1), (-1, 1), (-1, -1)],
+        Role::Rook => &[(1, 0), (-1, 0), (0, 1), (0, -1)],
+        Role::Queen => &[
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+        ],
+        _ => &[],
+    }
+}
+
 /// Detector 1: Immediate checkmate.
 pub fn detects_checkmate(_before: &Chess, after: &Chess) -> bool {
     after.is_checkmate()
 }
 
-/// Helper: count valid fork targets attacked from `sq` by `piece` in `pos`.
-fn count_fork_targets(pos: &Chess, sq: Square, mover: Color, role: Role) -> Vec<Square> {
+/// Collect valid fork targets attacked from `sq` by `mover`'s `role` in `pos`.
+pub(crate) fn collect_fork_targets(pos: &Chess, sq: Square, mover: Color, role: Role) -> Vec<Square> {
     let enemy = mover.other();
     let my_val = role_value(role);
     let board = pos.board();
@@ -415,18 +519,19 @@ fn count_fork_targets(pos: &Chess, sq: Square, mover: Color, role: Role) -> Vec<
         }
         let target_val = role_value(target.role);
         let is_royal = target.role == Role::King;
-        let is_undefended_valuable =
-            target.role != Role::Pawn && attackers_of(pos, attacked, enemy).is_empty();
         let is_higher_value = target_val > my_val && target.role != Role::Pawn;
-        if is_royal || is_undefended_valuable || is_higher_value {
+        let is_winnable_non_pawn = target.role != Role::Pawn
+            && (attackers_of(pos, attacked, enemy).is_empty()
+                || see_threat_by(pos, attacked, mover) >= 2);
+        if is_royal || is_higher_value || is_winnable_non_pawn {
             targets.push(attacked);
         }
     }
     targets
 }
 
-/// Detector 2: Fork — moved piece newly attacks >= 2 valuable/royal/undefended enemy pieces
-/// without simply hanging itself on a safe square.
+/// Detector 2: Fork — moved piece newly attacks >= 2 valuable/royal/winnable enemy pieces
+/// and cannot simply be captured profitably via legal SEE.
 pub fn detects_fork(before: &Chess, after: &Chess, mv: Move) -> bool {
     let mover = before.turn();
     let to = mv.to();
@@ -436,27 +541,33 @@ pub fn detects_fork(before: &Chess, after: &Chess, mv: Move) -> bool {
     if moved_piece.color != mover || moved_piece.role == Role::King {
         return false;
     }
-    let after_targets = count_fork_targets(after, to, mover, moved_piece.role);
+    let after_targets = collect_fork_targets(after, to, mover, moved_piece.role);
     if after_targets.len() < 2 {
         return false;
     }
-    // Must actually create the fork rather than just already having >=2 targets on the previous square.
     if let Some(from) = mv.from() {
         if let Some(before_piece) = before.board().piece_at(from) {
-            if before_piece.role == moved_piece.role
-                && count_fork_targets(before, from, mover, before_piece.role).len() >= 2
-            {
-                return false;
+            if before_piece.role == moved_piece.role {
+                let before_targets = collect_fork_targets(before, from, mover, before_piece.role);
+                let new_targets = after_targets
+                    .iter()
+                    .filter(|sq| !before_targets.contains(sq))
+                    .count();
+                if before_targets.len() >= 2 && new_targets == 0 {
+                    return false;
+                }
             }
         }
     }
-    // Require the forking piece to be safe OR delivering check against a royal fork where
-    // the checker isn't simply captured with no net gain (e.g. knight fork defended or on safe square).
-    is_piece_safe(after, to, mover)
+    // Check that the forking piece isn't trivially lost via legal SEE (net of any capture just made).
+    let captured_val = mv.capture().map(role_value).unwrap_or(0);
+    let enemy_gain = see_gain_for_turn(after, to);
+    enemy_gain <= captured_val
 }
 
-/// Find all `(pinner_sq, pinned_sq, back_sq)` pins held by `mover` in `pos`.
-fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
+/// Find all meaningful `(pinner_sq, pinned_sq, back_sq)` pins held by `mover` in `pos`.
+/// Excludes meaningless "pins" of dead blocked pawns that neither defend an ally nor threaten an enemy.
+pub(crate) fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
     let enemy = mover.other();
     let board = pos.board();
     let mut pins = Vec::new();
@@ -467,22 +578,7 @@ fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
         if !is_slider(piece.role) {
             continue;
         }
-        let dirs: &[(i32, i32)] = match piece.role {
-            Role::Bishop => &[(1, 1), (1, -1), (-1, 1), (-1, -1)],
-            Role::Rook => &[(1, 0), (-1, 0), (0, 1), (0, -1)],
-            Role::Queen => &[
-                (1, 1),
-                (1, -1),
-                (-1, 1),
-                (-1, -1),
-                (1, 0),
-                (-1, 0),
-                (0, 1),
-                (0, -1),
-            ],
-            _ => &[],
-        };
-        for &(df, dr) in dirs {
+        for &(df, dr) in slider_dirs(piece.role) {
             let Some(front_sq) = first_piece_on_ray(pos, sq, df, dr) else {
                 continue;
             };
@@ -501,6 +597,20 @@ fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
             if back.color != enemy {
                 continue;
             }
+            // If `front` is a pawn, only count it as a meaningful pin when that pawn actually
+            // attacks a friendly piece or defends an enemy non-pawn piece off the pin ray.
+            if front.role == Role::Pawn {
+                let pawn_attacks = board.attacks_from(front_sq);
+                let has_tactical_duty = pawn_attacks.into_iter().any(|t| {
+                    board.piece_at(t).is_some_and(|p| {
+                        (p.color == mover && p.role != Role::Pawn)
+                            || (p.color == enemy && p.role != Role::Pawn && p.role != Role::King)
+                    })
+                });
+                if !has_tactical_duty {
+                    continue;
+                }
+            }
             let front_val = role_value(front.role);
             let back_val = role_value(back.role);
             let is_absolute = back.role == Role::King;
@@ -513,17 +623,21 @@ fn find_pins(pos: &Chess, mover: Color) -> Vec<(Square, Square, Square)> {
     pins
 }
 
-/// Detector 4: Discovered attack — vacating `mv.from()` opens a friendly slider's line
-/// onto an enemy King, Queen, Rook, or undefended minor piece.
-pub fn detects_discovery(before: &Chess, after: &Chess, mv: Move) -> bool {
+/// Detector: Discovered attack (and discovered check). Returns `(has_discovery, has_discovered_check)`.
+pub(crate) fn detect_discovery_details(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+) -> Option<(Square, Square, bool)> {
     let mover = before.turn();
     let Some(from) = mv.from() else {
-        return false;
+        return None;
     };
     let enemy = mover.other();
     let board_after = after.board();
     let board_before = before.board();
 
+    let mut found: Option<(Square, Square, bool)> = None;
     for slider_sq in board_after.by_color(mover) {
         if slider_sq == mv.to() {
             continue;
@@ -540,7 +654,10 @@ pub fn detects_discovery(before: &Chess, after: &Chess, mv: Move) -> bool {
         if !slider_can_move_dir(slider.role, df, dr) {
             continue;
         }
-        // Confirm nothing stood between the slider and `from` before the move.
+        // If `mv.to()` stayed on the exact same ray in the same direction, the line isn't opened!
+        if ray_direction(slider_sq, mv.to()) == Some((df, dr)) {
+            continue;
+        }
         if first_piece_on_ray(before, slider_sq, df, dr) != Some(from) {
             continue;
         }
@@ -553,26 +670,31 @@ pub fn detects_discovery(before: &Chess, after: &Chess, mv: Move) -> bool {
         if target.color != enemy || target.role == Role::Pawn {
             continue;
         }
-        // Require the discovered target to be significant (royal, higher value, or undefended).
         let is_royal = target.role == Role::King;
-        let is_undefended = attackers_of(after, target_sq, enemy).is_empty();
+        let is_winnable = is_square_losing_see(after, target_sq, enemy, 2);
         let is_higher_value = role_value(target.role) > role_value(slider.role);
-        let was_already_hanging =
-            board_before.piece_at(target_sq).is_some() && is_square_hanging_or_losing(before, target_sq, enemy);
-        if is_royal || is_undefended || is_higher_value || !was_already_hanging && target.role == Role::Queen {
-            return true;
+        let was_already_losing = board_before.piece_at(target_sq).is_some()
+            && is_square_losing_see(before, target_sq, enemy, 2);
+        if is_royal || (!was_already_losing && (is_winnable || is_higher_value)) {
+            if is_royal {
+                return Some((slider_sq, target_sq, true));
+            }
+            found = Some((slider_sq, target_sq, false));
         }
     }
-    false
+    found
 }
 
-/// Detector 5: Free / hanging piece capture.
-pub fn detects_free_piece(before: &Chess, after: &Chess, mv: Move) -> bool {
+/// Detector: Free / hanging piece capture (SEE-verified & recapture-aware).
+pub fn detects_free_piece_with_context(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+    ctx: MoveTacticContext<'_>,
+) -> bool {
     if !mv.is_capture() {
         return false;
     }
-    let mover = before.turn();
-    let enemy = mover.other();
     let captured_role = before
         .board()
         .piece_at(mv.to())
@@ -584,36 +706,34 @@ pub fn detects_free_piece(before: &Chess, after: &Chess, mv: Move) -> bool {
     if captured == Role::Pawn || captured == Role::King {
         return false;
     }
-    let capturer_role = after
-        .board()
-        .piece_at(mv.to())
-        .map(|p| p.role)
-        .unwrap_or(Role::Queen);
     let captured_val = role_value(captured);
-    let capturer_val = role_value(capturer_role);
-    let enemy_can_recapture = !attackers_of(after, mv.to(), enemy).is_empty();
-    if !enemy_can_recapture {
-        return true;
+    // Filter out routine equal recaptures (e.g. Bxf6 Bxf6, Nxd3+ Qxd3).
+    if ctx.prev_capture_sq == Some(mv.to()) && captured_val <= ctx.prev_captured_val + 1 {
+        return false;
     }
-    // Even if recaptured, capturing a much higher-value piece wins material cleanly.
-    captured_val >= capturer_val + 2
+    // Check net material won after legal opponent recapture sequence on `mv.to()`.
+    let enemy_recapture_gain = see_gain_for_turn(after, mv.to());
+    captured_val - enemy_recapture_gain >= 2
 }
 
-/// Detector 6: Removes defender — captures a piece defending another non-pawn enemy piece
-/// that becomes newly hanging/under-defended.
-pub fn detects_removes_defender(before: &Chess, after: &Chess, mv: Move) -> bool {
+/// Detector: Removes defender — captures a piece defending another non-pawn enemy piece
+/// that becomes newly losing (>= 2 pts via SEE), with positive combined material expectation.
+pub(crate) fn find_removed_defender_target(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+) -> Option<Square> {
     if !mv.is_capture() {
-        return false;
+        return None;
     }
     let mover = before.turn();
     let enemy = mover.other();
     let captured_sq = mv.to();
-    let Some(captured_piece) = before.board().piece_at(captured_sq) else {
-        return false;
-    };
+    let captured_piece = before.board().piece_at(captured_sq)?;
     if captured_piece.color != enemy {
-        return false;
+        return None;
     }
+    let net_on_capture_sq = role_value(captured_piece.role) - see_gain_for_turn(after, captured_sq);
 
     let defended_before = before.board().attacks_from(captured_sq);
     for target_sq in defended_before {
@@ -626,32 +746,93 @@ pub fn detects_removes_defender(before: &Chess, after: &Chess, mv: Move) -> bool
         if target.color != enemy || target.role == Role::Pawn || target.role == Role::King {
             continue;
         }
-        // Must have been attacked by mover before (or now) and NOT already hanging before.
-        let attacked_before = !attackers_of(before, target_sq, mover).is_empty();
-        let attacked_after = !attackers_of(after, target_sq, mover).is_empty();
-        if !attacked_after {
+        let before_gain = see_threat_by(before, target_sq, mover);
+        if before_gain >= 2 {
             continue;
         }
-        let was_hanging = attacked_before && is_square_hanging_or_losing(before, target_sq, enemy);
-        if !was_hanging && is_square_hanging_or_losing(after, target_sq, enemy) {
-            return true;
+        let after_gain = see_threat_by(after, target_sq, mover);
+        if after_gain >= 2 && net_on_capture_sq + after_gain >= 2 {
+            return Some(target_sq);
         }
     }
-    false
+    None
 }
 
-/// Detector 7: Trapped piece — attacks a non-pawn enemy piece that cannot legally escape
-/// without landing on an unsafe square or losing significant material.
-pub fn detects_trapped_piece(before: &Chess, after: &Chess, _mv: Move) -> bool {
-    // When the opponent is in check, non-king pieces cannot legally move away —
-    // they aren't trapped, the king is simply in check.
+pub fn detects_removes_defender(before: &Chess, after: &Chess, mv: Move) -> bool {
+    find_removed_defender_target(before, after, mv).is_some()
+}
+
+/// Detector: Overloaded defender — an enemy piece is the sole protector keeping two
+/// distinct attacked non-pawn targets from falling (after `mv` adds the new threat).
+pub fn detects_overloaded_defender(before: &Chess, after: &Chess, _mv: Move) -> bool {
     if after.is_check() {
         return false;
     }
     let mover = before.turn();
     let enemy = mover.other();
+    let board = after.board();
+
+    for def_sq in board.by_color(enemy) {
+        let Some(def_piece) = board.piece_at(def_sq) else {
+            continue;
+        };
+        if def_piece.role == Role::King {
+            continue;
+        }
+        let defended = board.attacks_from(def_sq);
+        let mut critical_targets = Vec::new();
+        for t_sq in defended {
+            if t_sq == def_sq {
+                continue;
+            }
+            let Some(t_piece) = board.piece_at(t_sq) else {
+                continue;
+            };
+            if t_piece.color != enemy || t_piece.role == Role::Pawn || t_piece.role == Role::King {
+                continue;
+            }
+            if attackers_of(after, t_sq, mover).is_empty() {
+                continue;
+            }
+            // Currently held (see_gain < 2), AND `def_sq` is the ONLY non-king defender or removing it drops SEE.
+            let enemy_defs = attackers_of(after, t_sq, enemy);
+            let mover_atks = attackers_of(after, t_sq, mover);
+            if enemy_defs.count() == 1
+                && enemy_defs.contains(def_sq)
+                && !mover_atks.is_empty()
+                && see_threat_by(after, t_sq, mover) == 0
+            {
+                critical_targets.push(t_sq);
+            }
+        }
+        if critical_targets.len() >= 2 {
+            // Confirm this overload wasn't already identically present before `mv`.
+            let already_before = critical_targets
+                .iter()
+                .all(|&t_sq| !attackers_of(before, t_sq, mover).is_empty());
+            if !already_before {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detector: Trapped piece — 2-ply legal SEE verification!
+/// Finds a newly threatened non-pawn enemy piece (`mover_see >= 2`) such that NO legal
+/// opponent reply (escaping, capturing our attacker, interposing, or defending) prevents
+/// `mover` from winning >= 2 material points net.
+pub(crate) fn find_trapped_piece_sq(before: &Chess, after: &Chess) -> Option<Square> {
+    if after.is_check() {
+        return None;
+    }
+    let mover = before.turn();
+    let enemy = mover.other();
     let board_after = after.board();
     let legal_replies = after.legal_moves();
+    if legal_replies.is_empty() {
+        return None;
+    }
 
     for sq in board_after.by_color(enemy) {
         let Some(piece) = board_after.piece_at(sq) else {
@@ -660,55 +841,39 @@ pub fn detects_trapped_piece(before: &Chess, after: &Chess, _mv: Move) -> bool {
         if piece.role == Role::Pawn || piece.role == Role::King {
             continue;
         }
-        // Only check pieces that are attacked after `mv` and were NOT already trapped/hanging.
-        if !is_square_hanging_or_losing(after, sq, enemy) {
+        if see_threat_by(after, sq, mover) < 2 {
             continue;
         }
-        if is_square_hanging_or_losing(before, sq, enemy) {
+        if see_threat_by(before, sq, mover) >= 2 {
             continue;
         }
-        // Ignore if the enemy can simply capture our attacker on `mv.to()` safely with a cheaper piece.
-        let victim_val = role_value(piece.role);
-        let escape_moves: Vec<Move> = legal_replies
-            .iter()
-            .copied()
-            .filter(|m| m.from() == Some(sq))
-            .collect();
-        let has_safe_escape = escape_moves.into_iter().any(|reply| {
-            let captured_val = board_after
-                .piece_at(reply.to())
-                .map(|p| role_value(p.role))
-                .unwrap_or(0);
-            if captured_val >= victim_val {
-                return true;
-            }
+
+        // Test all legal replies for `enemy`: if ANY reply rescues the piece without
+        // dropping >= 2 net points (either on the trapped piece or on the square `reply`
+        // moved to, e.g. a desperate rook sacrifice / spite-check), it's not trapped.
+        let can_save = legal_replies.iter().copied().any(|reply| {
+            let reply_captured = reply.capture().map(role_value).unwrap_or(0);
             let mut next = after.clone();
             next.play_unchecked(reply);
-            is_piece_safe(&next, reply.to(), enemy)
+            let victim_now_sq = if reply.from() == Some(sq) {
+                reply.to()
+            } else {
+                sq
+            };
+            let mover_follow_gain =
+                see_gain_for_turn(&next, victim_now_sq).max(see_gain_for_turn(&next, reply.to()));
+            mover_follow_gain - reply_captured < 2
         });
-        if !has_safe_escape {
-            return true;
+
+        if !can_save {
+            return Some(sq);
         }
     }
-    false
+    None
 }
 
-fn slider_dirs(role: Role) -> &'static [(i32, i32)] {
-    match role {
-        Role::Bishop => &[(1, 1), (1, -1), (-1, 1), (-1, -1)],
-        Role::Rook => &[(1, 0), (-1, 0), (0, 1), (0, -1)],
-        Role::Queen => &[
-            (1, 1),
-            (1, -1),
-            (-1, 1),
-            (-1, -1),
-            (1, 0),
-            (-1, 0),
-            (0, 1),
-            (0, -1),
-        ],
-        _ => &[],
-    }
+pub fn detects_trapped_piece(before: &Chess, after: &Chess, _mv: Move) -> bool {
+    find_trapped_piece_sq(before, after).is_some()
 }
 
 /// Detector: Double check — two or more friendly pieces check the enemy king simultaneously.
@@ -716,17 +881,19 @@ pub fn detects_double_check(_before: &Chess, after: &Chess) -> bool {
     after.checkers().count() >= 2
 }
 
-/// Detector: Skewer — safe slider attacks a high-value enemy piece (K/Q/R) with a
+/// Detector: Skewer — safe slider newly attacks a high-value enemy piece (K/Q/R) with a
 /// lower-value or undefended enemy piece directly behind it on the same ray.
-pub fn detects_skewer(before: &Chess, after: &Chess, mv: Move) -> bool {
+pub(crate) fn find_skewer_targets(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+) -> Option<(Square, Square)> {
     let mover = before.turn();
     let enemy = mover.other();
     let to = mv.to();
-    let Some(slider) = after.board().piece_at(to) else {
-        return false;
-    };
+    let slider = after.board().piece_at(to)?;
     if slider.color != mover || !is_slider(slider.role) || !is_piece_safe(after, to, mover) {
-        return false;
+        return None;
     }
     let board_after = after.board();
     for &(df, dr) in slider_dirs(slider.role) {
@@ -737,6 +904,13 @@ pub fn detects_skewer(before: &Chess, after: &Chess, mv: Move) -> bool {
             continue;
         };
         if front.color != enemy || !matches!(front.role, Role::King | Role::Queen | Role::Rook) {
+            continue;
+        }
+        // Must compel `front` to move (in check, higher value than slider, or undefended).
+        let compels_front = front.role == Role::King
+            || role_value(front.role) > role_value(slider.role)
+            || is_square_losing_see(after, front_sq, enemy, 2);
+        if !compels_front {
             continue;
         }
         let Some(back_sq) = first_piece_on_ray(after, front_sq, df, dr) else {
@@ -751,20 +925,28 @@ pub fn detects_skewer(before: &Chess, after: &Chess, mv: Move) -> bool {
         let is_skewer = if front.role == Role::King {
             attackers_of(after, back_sq, enemy).is_empty()
                 || role_value(back.role) > role_value(slider.role)
-                || matches!(back.role, Role::Queen | Role::Rook | Role::Bishop | Role::Knight)
+                || matches!(
+                    back.role,
+                    Role::Queen | Role::Rook | Role::Bishop | Role::Knight
+                )
         } else {
-            role_value(back.role) < role_value(front.role)
-                && attackers_of(after, back_sq, enemy).is_empty()
+            role_value(back.role) <= role_value(front.role)
+                && (attackers_of(after, back_sq, enemy).is_empty()
+                    || role_value(back.role) > role_value(slider.role))
         };
         if is_skewer {
-            return true;
+            return Some((front_sq, back_sq));
         }
     }
-    false
+    None
 }
 
-/// Detector: Weak back-rank check — safe rook or queen checks an enemy king trapped
-/// on its back rank with no escape square on the adjacent rank.
+pub fn detects_skewer(before: &Chess, after: &Chess, mv: Move) -> bool {
+    find_skewer_targets(before, after, mv).is_some()
+}
+
+/// Detector: Weak back-rank check — rook or queen checks an enemy king boxed in on its
+/// back rank with no escape square off the back rank (either immediate mate or safe check).
 pub fn detects_weak_back_rank(before: &Chess, after: &Chess, mv: Move) -> bool {
     if !after.is_check() {
         return false;
@@ -782,7 +964,10 @@ pub fn detects_weak_back_rank(before: &Chess, after: &Chess, mv: Move) -> bool {
         Color::Black => Rank::Eighth,
         Color::White => Rank::First,
     };
-    if to.rank() != back_rank || !is_piece_safe(after, to, mover) {
+    if to.rank() != back_rank {
+        return false;
+    }
+    if !after.is_checkmate() && !is_piece_safe(after, to, mover) {
         return false;
     }
     let Some(king_sq) = after.board().king_of(enemy) else {
@@ -798,9 +983,7 @@ pub fn detects_weak_back_rank(before: &Chess, after: &Chess, mv: Move) -> bool {
     let board = after.board();
     for df in -1..=1 {
         if let Some(escape) = step_square(king_sq, df, forward_dr) {
-            let blocked_by_own = board
-                .piece_at(escape)
-                .is_some_and(|p| p.color == enemy);
+            let blocked_by_own = board.piece_at(escape).is_some_and(|p| p.color == enemy);
             let controlled = !attackers_of(after, escape, mover).is_empty();
             if !blocked_by_own && !controlled {
                 return false;
@@ -845,8 +1028,6 @@ pub fn detects_x_ray(before: &Chess, after: &Chess, mv: Move) -> bool {
         let valuable_target = back.role == Role::King
             || back.role == Role::Queen
             || (back.role == Role::Rook && attackers_of(after, back_sq, enemy).is_empty());
-        // Exclude pure enemy-to-enemy pin cases (handled by Pin) by requiring either
-        // a friendly intervening piece or an enemy piece of equal/higher value.
         let is_x_ray = valuable_target
             && (front.color == mover || role_value(front.role) >= role_value(back.role));
         if is_x_ray {
@@ -857,8 +1038,7 @@ pub fn detects_x_ray(before: &Chess, after: &Chess, mv: Move) -> bool {
 }
 
 /// Detector: Interference — safe non-capturing move lands between an enemy slider and
-/// another enemy piece it defends/coordinates with (specifically cutting defense of an
-/// attacked non-pawn piece or severing two heavy pieces R/Q).
+/// another enemy piece it defends/coordinates with.
 pub fn detects_interference(before: &Chess, after: &Chess, mv: Move) -> bool {
     if mv.is_capture() {
         return false;
@@ -870,12 +1050,7 @@ pub fn detects_interference(before: &Chess, after: &Chess, mv: Move) -> bool {
         return false;
     }
     let board = before.board();
-    let dirs = [
-        (1, 0),
-        (0, 1),
-        (1, 1),
-        (1, -1),
-    ];
+    let dirs = [(1, 0), (0, 1), (1, 1), (1, -1)];
     for &(df, dr) in &dirs {
         let Some(sq_a) = first_piece_on_ray(before, to, df, dr) else {
             continue;
@@ -894,8 +1069,10 @@ pub fn detects_interference(before: &Chess, after: &Chess, mv: Move) -> bool {
         if !a_slides && !b_slides {
             continue;
         }
-        let a_attacked = pa.role != Role::Pawn && !attackers_of(after, sq_a, mover).is_empty() && b_slides;
-        let b_attacked = pb.role != Role::Pawn && !attackers_of(after, sq_b, mover).is_empty() && a_slides;
+        let a_attacked =
+            pa.role != Role::Pawn && !attackers_of(after, sq_a, mover).is_empty() && b_slides;
+        let b_attacked =
+            pb.role != Role::Pawn && !attackers_of(after, sq_b, mover).is_empty() && a_slides;
         let both_heavy = matches!(pa.role, Role::Rook | Role::Queen)
             && matches!(pb.role, Role::Rook | Role::Queen);
         if a_attacked || b_attacked || both_heavy {
@@ -936,7 +1113,7 @@ pub fn detects_pawn_fork(before: &Chess, after: &Chess, mv: Move) -> bool {
 }
 
 /// Detector (specialized): Battery — safe slider aligns with another friendly slider
-/// along an open ray toward an enemy piece or the enemy king ring.
+/// along an open ray toward an enemy non-pawn piece or enemy king ring.
 pub fn detects_battery(before: &Chess, after: &Chess, mv: Move) -> bool {
     let mover = before.turn();
     let enemy = mover.other();
@@ -958,7 +1135,6 @@ pub fn detects_battery(before: &Chess, after: &Chess, mv: Move) -> bool {
         if ally.color != mover || !slider_can_move_dir(ally.role, df, dr) {
             continue;
         }
-        // Exclude already aligned on the same ray before the move.
         let was_aligned = mv.from().is_some_and(|from| {
             ray_direction(ally_sq, from) == Some((df, dr))
                 && first_piece_on_ray(before, ally_sq, df, dr) == Some(from)
@@ -1017,8 +1193,7 @@ pub fn detects_f2_f7_weakness(before: &Chess, after: &Chess, mv: Move) -> bool {
         Color::White => Square::F7,
         Color::Black => Square::F2,
     };
-    let hits_weak = mv.to() == weak_sq
-        || after.board().attacks_from(mv.to()).contains(weak_sq);
+    let hits_weak = mv.to() == weak_sq || after.board().attacks_from(mv.to()).contains(weak_sq);
     if !hits_weak {
         return false;
     }
@@ -1030,8 +1205,7 @@ pub fn detects_f2_f7_weakness(before: &Chess, after: &Chess, mv: Move) -> bool {
                 .next()
                 .and_then(|sq| before.board().piece_at(sq))
                 .is_some_and(|p| p.role == Role::King));
-    only_king_or_none
-        && (mv.to() == weak_sq || attackers_of(after, weak_sq, mover).count() >= 2)
+    only_king_or_none && (mv.to() == weak_sq || attackers_of(after, weak_sq, mover).count() >= 2)
 }
 
 /// Detector (specialized): Greek Gift bishop sacrifice (Bxh7+ / Bxh2+).
@@ -1060,7 +1234,6 @@ pub fn detects_greek_gift(before: &Chess, after: &Chess, mv: Move) -> bool {
     if !castled_kings.contains(&king_sq) {
         return false;
     }
-    // Classic Greek gift requires a queen still available to join the attack.
     !(after.board().queens() & after.board().by_color(mover)).is_empty()
 }
 
@@ -1086,12 +1259,20 @@ pub fn detects_advanced_pawn(before: &Chess, after: &Chess, mv: Move) -> bool {
 
 /// Detector (specialized): Underpromotion (=N, =B, =R).
 pub fn detects_underpromotion(_before: &Chess, mv: Move) -> bool {
-    matches!(mv.promotion(), Some(Role::Knight | Role::Bishop | Role::Rook))
+    matches!(
+        mv.promotion(),
+        Some(Role::Knight | Role::Bishop | Role::Rook)
+    )
 }
 
-/// Detector (specialized): Clearance — non-capturing move vacates a square that a friendly
-/// piece now attacks, and placing that ally on the vacated square would deliver check.
-pub fn detects_clearance(before: &Chess, after: &Chess, mv: Move) -> bool {
+/// Detector (specialized): Clearance — non-capturing move vacates a square (or line) that
+/// a friendly piece immediately exploits with check or in the 3-ply PV follow-up.
+pub fn detects_clearance(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+    pv_uci: Option<&str>,
+) -> bool {
     if mv.is_capture() {
         return false;
     }
@@ -1100,6 +1281,23 @@ pub fn detects_clearance(before: &Chess, after: &Chess, mv: Move) -> bool {
     let Some(from) = mv.from() else {
         return false;
     };
+    // 1. PV-confirmed square clearance: ally jumps directly onto `from` on `pv[2]`.
+    if let Some(pv) = pv_uci {
+        let mut toks = pv.split_whitespace();
+        let _m0 = toks.next();
+        if let (Some(opp_str), Some(m2_str)) = (toks.next(), toks.next()) {
+            if let Some(opp_mv) = parse_uci_move(after, opp_str) {
+                let mut pos2 = after.clone();
+                pos2.play_unchecked(opp_mv);
+                if let Some(m2) = parse_uci_move(&pos2, m2_str) {
+                    if m2.to() == from && m2.from() != Some(mv.to()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // 2. Geometric square clearance for check.
     let Some(enemy_king) = after.board().king_of(enemy) else {
         return false;
     };
@@ -1114,15 +1312,16 @@ pub fn detects_clearance(before: &Chess, after: &Chess, mv: Move) -> bool {
         if ally.role == Role::King || ally.role == Role::Pawn {
             continue;
         }
-        // Approximate: would `ally` standing on `from` attack `enemy_king` along an unobstructed line?
         let checks_from_vacated = match ally.role {
             Role::Knight => {
                 let df = (enemy_king.file() as i32 - from.file() as i32).abs();
                 let dr = (enemy_king.rank() as i32 - from.rank() as i32).abs();
                 (df == 1 && dr == 2) || (df == 2 && dr == 1)
             }
-            role if is_slider(role) => ray_direction(from, enemy_king)
-                .is_some_and(|(df, dr)| slider_can_move_dir(role, df, dr) && first_piece_on_ray(after, from, df, dr) == Some(enemy_king)),
+            role if is_slider(role) => ray_direction(from, enemy_king).is_some_and(|(df, dr)| {
+                slider_can_move_dir(role, df, dr)
+                    && first_piece_on_ray(after, from, df, dr) == Some(enemy_king)
+            }),
             _ => false,
         };
         if checks_from_vacated {
@@ -1132,13 +1331,172 @@ pub fn detects_clearance(before: &Chess, after: &Chess, mv: Move) -> bool {
     false
 }
 
-/// Run all geometric motif detectors (major + specialized) on a single legal move.
-pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
+/// Detector (specialized): Zwischenzug (in-between move) — right after the opponent captures
+/// a piece (`prev_captured_val >= 3`), instead of immediately recapturing on `prev_capture_sq`,
+/// `mv` plays an intermediate check or stronger threat and then recaptures/wins in `pv[2]`.
+pub fn detects_zwischenzug(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+    ctx: MoveTacticContext<'_>,
+) -> bool {
+    let Some(recap_sq) = ctx.prev_capture_sq else {
+        return false;
+    };
+    if ctx.prev_captured_val < 3 || mv.to() == recap_sq {
+        return false;
+    }
+    let mover = before.turn();
+    // We must actually have had a legal recapture available on `recap_sq` before `mv`!
+    let had_recapture = before
+        .legal_moves()
+        .iter()
+        .any(|m| m.to() == recap_sq && m.is_capture());
+    if !had_recapture {
+        return false;
+    }
+    // `mv` must create an urgent intermediate threat (check, or safe attack on enemy Queen/Rook).
+    let attacks_heavy = after
+        .board()
+        .attacks_from(mv.to())
+        .into_iter()
+        .any(|sq| {
+            after.board().piece_at(sq).is_some_and(|p| {
+                p.color == mover.other()
+                    && matches!(p.role, Role::Queen | Role::Rook)
+                    && role_value(p.role) > role_value(mv.role())
+            })
+        });
+    if !after.is_check() && !attacks_heavy {
+        return false;
+    }
+    // Confirm via PV (if present) that `mv2` recaptures on `recap_sq` or delivers checkmate.
+    if let Some(pv) = ctx.pv_uci {
+        let mut toks = pv.split_whitespace();
+        let _m0 = toks.next();
+        if let (Some(opp_str), Some(m2_str)) = (toks.next(), toks.next()) {
+            if let Some(opp_mv) = parse_uci_move(after, opp_str) {
+                let mut pos2 = after.clone();
+                pos2.play_unchecked(opp_mv);
+                if let Some(m2) = parse_uci_move(&pos2, m2_str) {
+                    let mut pos3 = pos2.clone();
+                    pos3.play_unchecked(m2);
+                    return m2.to() == recap_sq || pos3.is_checkmate();
+                }
+            }
+        }
+        false
+    } else {
+        after.is_check()
+    }
+}
+
+/// 3-ply PV Combination Lookahead (`mv0 -> opp1 -> mv2`):
+/// Detects `Deflection` (sacrifice/check lures an enemy defender or king onto a vulnerable square)
+/// and surfaces the concrete follow-up tactical motif (`Checkmate`, `Fork`, `Skewer`, `WeakBackRank`, `Pin`).
+fn detect_pv_combination_motifs(
+    before: &Chess,
+    after: &Chess,
+    mv: Move,
+    pv_uci: &str,
+    out: &mut Vec<TacticalMotif>,
+) {
+    let mut toks = pv_uci.split_whitespace();
+    let Some(first_tok) = toks.next() else {
+        return;
+    };
+    // Ensure the PV starts with `mv` itself!
+    if parse_uci_move(before, first_tok) != Some(mv) {
+        return;
+    }
+    let (Some(opp_str), Some(m2_str)) = (toks.next(), toks.next()) else {
+        return;
+    };
+    let Some(opp_mv) = parse_uci_move(after, opp_str) else {
+        return;
+    };
+
+    let mover = before.turn();
+    let captured_val = mv.capture().map(role_value).unwrap_or(0);
+    let is_forcing_setup =
+        after.is_check() || mv.is_capture() || see_gain_for_turn(after, mv.to()) > captured_val;
+    if !is_forcing_setup {
+        return;
+    }
+
+    let mut pos2 = after.clone();
+    pos2.play_unchecked(opp_mv);
+    let Some(m2) = parse_uci_move(&pos2, m2_str) else {
+        return;
+    };
+    let mut pos3 = pos2.clone();
+    pos3.play_unchecked(m2);
+
+    let mut follow_motifs = Vec::new();
+    if detects_checkmate(&pos2, &pos3) {
+        follow_motifs.push(TacticalMotif::Checkmate);
+    }
+    if detects_weak_back_rank(&pos2, &pos3, m2) {
+        follow_motifs.push(TacticalMotif::WeakBackRank);
+    }
+    if detects_fork(&pos2, &pos3, m2) {
+        follow_motifs.push(TacticalMotif::Fork);
+    }
+    if detects_skewer(&pos2, &pos3, m2) {
+        follow_motifs.push(TacticalMotif::Skewer);
+    }
+    if detects_double_check(&pos2, &pos3) {
+        follow_motifs.push(TacticalMotif::DoubleCheck);
+    }
+    if detects_free_piece_with_context(
+        &pos2,
+        &pos3,
+        m2,
+        MoveTacticContext {
+            prev_capture_sq: opp_mv.is_capture().then(|| opp_mv.to()),
+            prev_captured_val: opp_mv.capture().map(role_value).unwrap_or(0),
+            pv_uci: None,
+        },
+    ) {
+        follow_motifs.push(TacticalMotif::FreePiece);
+    }
+
+    if follow_motifs.is_empty() {
+        return;
+    }
+
+    // Did `opp_mv` get deflected/decoyed (captured our sacrificed piece on `mv.to()`, or king was
+    // forced onto `opp_mv.to()`)?
+    let deflected = opp_mv.to() == mv.to()
+        || (after.is_check() && opp_mv.role() == Role::King);
+    if deflected && !out.contains(&TacticalMotif::Deflection) {
+        out.push(TacticalMotif::Deflection);
+    }
+
+    // Surface high-value follow-up motif (excluding immediate Checkmate on `mv` itself, so we only
+    // promote Fork/Skewer/WeakBackRank/DoubleCheck when `mv0` set it up!).
+    for fm in follow_motifs {
+        if fm != TacticalMotif::Checkmate && fm != TacticalMotif::FreePiece && !out.contains(&fm) {
+            out.push(fm);
+        } else if fm == TacticalMotif::WeakBackRank && !out.contains(&TacticalMotif::WeakBackRank) {
+            out.push(TacticalMotif::WeakBackRank);
+        }
+    }
+    let _ = mover;
+}
+
+/// Run all geometric & PV-aware motif detectors (major + specialized) on a single legal move.
+pub fn detect_motifs_with_context(
+    before: &Chess,
+    mv: Move,
+    ctx: MoveTacticContext<'_>,
+) -> Vec<TacticalMotif> {
     let mut after = before.clone();
     after.play_unchecked(mv);
     let mover = before.turn();
     let to = mv.to();
     let mut motifs = Vec::new();
+
     if detects_checkmate(before, &after) {
         motifs.push(TacticalMotif::Checkmate);
     }
@@ -1151,12 +1509,14 @@ pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
     if detects_pawn_fork(before, &after, mv) {
         motifs.push(TacticalMotif::PawnFork);
     }
+
     // Pin + specialized sub-classifications (absolute / relative / cross pin)
+    let captured_val = mv.capture().map(role_value).unwrap_or(0);
     let is_safe_slider_move = after
         .board()
         .piece_at(to)
         .is_some_and(|p| p.color == mover && is_slider(p.role))
-        && is_piece_safe(&after, to, mover);
+        && see_gain_for_turn(&after, to) <= captured_val;
     if is_safe_slider_move {
         let before_pins = find_pins(before, mover);
         let after_pins = find_pins(&after, mover);
@@ -1191,7 +1551,6 @@ pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
             if has_rel {
                 motifs.push(TacticalMotif::RelativePin);
             }
-            // Cross-pin: an enemy piece newly pinned by 2+ distinct pinners.
             let is_cross = after_pins.iter().any(|&(_, pinned, _)| {
                 let after_cnt = after_pins.iter().filter(|&&(_, p, _)| p == pinned).count();
                 let before_cnt = before_pins.iter().filter(|&&(_, p, _)| p == pinned).count();
@@ -1202,17 +1561,24 @@ pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
             }
         }
     }
+
     if detects_skewer(before, &after, mv) {
         motifs.push(TacticalMotif::Skewer);
     }
-    if detects_discovery(before, &after, mv) {
+    if let Some((_, _, is_disc_check)) = detect_discovery_details(before, &after, mv) {
         motifs.push(TacticalMotif::Discovery);
+        if is_disc_check {
+            motifs.push(TacticalMotif::DiscoveredCheck);
+        }
     }
-    if detects_free_piece(before, &after, mv) {
+    if detects_free_piece_with_context(before, &after, mv, ctx) {
         motifs.push(TacticalMotif::FreePiece);
     }
     if detects_removes_defender(before, &after, mv) {
         motifs.push(TacticalMotif::RemovesDefender);
+    }
+    if detects_overloaded_defender(before, &after, mv) {
+        motifs.push(TacticalMotif::OverloadedDefender);
     }
     if detects_trapped_piece(before, &after, mv) {
         motifs.push(TacticalMotif::TrappedPiece);
@@ -1244,13 +1610,29 @@ pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
     if detects_underpromotion(before, mv) {
         motifs.push(TacticalMotif::Underpromotion);
     }
-    if detects_clearance(before, &after, mv) {
+    if detects_clearance(before, &after, mv, ctx.pv_uci) {
         motifs.push(TacticalMotif::Clearance);
+    }
+    if detects_zwischenzug(before, &after, mv, ctx) {
+        motifs.push(TacticalMotif::Zwischenzug);
+    }
+    if let Some(pv) = ctx.pv_uci {
+        detect_pv_combination_motifs(before, &after, mv, pv, &mut motifs);
     }
     motifs
 }
 
-fn eval_swing(prev: &TacticsPlyInput, curr: &TacticsPlyInput, mover: Color) -> Option<(f64, f64, bool, bool)> {
+/// Convenience wrapper without previous-ply recapture or PV context (used by unit tests).
+#[cfg(test)]
+pub fn detect_geometric_motifs(before: &Chess, mv: Move) -> Vec<TacticalMotif> {
+    detect_motifs_with_context(before, mv, MoveTacticContext::default())
+}
+
+fn eval_swing(
+    prev: &TacticsPlyInput,
+    curr: &TacticsPlyInput,
+    mover: Color,
+) -> Option<(f64, f64, bool, bool)> {
     let prev_cp = normalize_score_for_color(prev.eval_cp, prev.mate_in, &prev.fen, mover)?;
     let next_cp = normalize_score_for_color(curr.eval_cp, curr.mate_in, &curr.fen, mover)?;
     let cp_loss = move_cp_loss(prev_cp, next_cp);
@@ -1288,18 +1670,49 @@ pub fn analyze_game_tactics(plies: &[TacticsPlyInput]) -> Vec<TacticEvent> {
         };
         let cp_loss_i32 = Some(cp_loss.round() as i32);
 
+        // Extract whether the opponent's previous move captured one of our pieces so
+        // routine recaptures aren't miscounted as winning free pieces (and intermediate
+        // checks can be detected as Zwischenzug!).
+        let (prev_capture_sq, prev_captured_val) = if i > 0 && sorted[i - 1].ply + 1 == prev.ply {
+            let earlier = sorted[i - 1];
+            earlier
+                .played_uci
+                .as_deref()
+                .and_then(|u| {
+                    let pos0 = parse_fen_to_position(&earlier.fen).ok()?;
+                    let m0 = parse_uci_move(&pos0, u)?;
+                    m0.capture().map(|role| (Some(m0.to()), role_value(role)))
+                })
+                .unwrap_or((None, 0))
+        } else {
+            (None, 0)
+        };
+
         let played_uci = prev.played_uci.as_deref().unwrap_or("");
         let best_uci = prev.best_uci.as_deref().unwrap_or("");
+        let pv_str = prev.pv_uci.as_deref();
+
+        let played_ctx = MoveTacticContext {
+            prev_capture_sq,
+            prev_captured_val,
+            pv_uci: (played_uci == best_uci).then_some(pv_str).flatten(),
+        };
+        let best_ctx = MoveTacticContext {
+            prev_capture_sq,
+            prev_captured_val,
+            pv_uci: pv_str,
+        };
 
         let played_motifs = if !played_uci.is_empty() {
             parse_uci_move(&before_pos, played_uci)
-                .map(|mv| detect_geometric_motifs(&before_pos, mv))
+                .map(|mv| detect_motifs_with_context(&before_pos, mv, played_ctx))
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
 
-        let is_good_move = cp_loss <= FOUND_MAX_CP_LOSS && win_loss <= FOUND_MAX_WIN_LOSS && !missed_mate;
+        let is_good_move =
+            cp_loss <= FOUND_MAX_CP_LOSS && win_loss <= FOUND_MAX_WIN_LOSS && !missed_mate;
         let is_big_miss =
             cp_loss >= MISSED_MIN_CP_LOSS || win_loss >= MISSED_MIN_WIN_LOSS || missed_mate;
         let is_other_miss = cp_loss >= OTHER_TACTIC_MIN_CP_LOSS
@@ -1323,7 +1736,7 @@ pub fn analyze_game_tactics(plies: &[TacticsPlyInput]) -> Vec<TacticEvent> {
         // 2. Missed motifs from the engine's best move when materially better than the played move.
         if is_big_miss && !best_uci.is_empty() && best_uci != played_uci {
             let best_motifs = parse_uci_move(&before_pos, best_uci)
-                .map(|mv| detect_geometric_motifs(&before_pos, mv))
+                .map(|mv| detect_motifs_with_context(&before_pos, mv, best_ctx))
                 .unwrap_or_default();
             let mut emitted_missed = false;
             for &motif in &best_motifs {
@@ -1359,7 +1772,16 @@ pub fn analyze_game_tactics(plies: &[TacticsPlyInput]) -> Vec<TacticEvent> {
             if !opp_best_uci.is_empty() {
                 if let Ok(after_pos) = parse_fen_to_position(&curr.fen) {
                     if let Some(reply) = parse_uci_move(&after_pos, opp_best_uci) {
-                        let reply_motifs = detect_geometric_motifs(&after_pos, reply);
+                        let played_mv_opt = parse_uci_move(&before_pos, played_uci);
+                        let opp_ctx = MoveTacticContext {
+                            prev_capture_sq: played_mv_opt
+                                .and_then(|m| m.is_capture().then(|| m.to())),
+                            prev_captured_val: played_mv_opt
+                                .and_then(|m| m.capture().map(role_value))
+                                .unwrap_or(0),
+                            pv_uci: curr.pv_uci.as_deref(),
+                        };
+                        let reply_motifs = detect_motifs_with_context(&after_pos, reply, opp_ctx);
                         if reply_motifs.is_empty() {
                             if is_other_miss || allowed_mate {
                                 events.push(TacticEvent {
@@ -1485,7 +1907,13 @@ pub fn aggregate_tactic_counts(
         None
     };
 
-    (motifs, total_found, total_missed, total_allowed, overall_conversion)
+    (
+        motifs,
+        total_found,
+        total_missed,
+        total_allowed,
+        overall_conversion,
+    )
 }
 
 #[cfg(test)]
@@ -1503,95 +1931,157 @@ mod tests {
         let fools_before = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2";
         let motifs = apply_and_detect(fools_before, "d8h4");
         assert!(motifs.contains(&TacticalMotif::Checkmate), "got {motifs:?}");
-        // Ensure non-mate move isn't flagged
         let non_mate = apply_and_detect(fools_before, "d8e7");
         assert!(!non_mate.contains(&TacticalMotif::Checkmate));
     }
 
     #[test]
-    fn detects_knight_royal_fork() {
-        // White knight jumps d5 -> c7 forking Black king on e8 and rook on a8 (safe on c7).
+    fn detects_knight_royal_fork_and_respects_pinned_defender_via_see() {
         let fen = "r3k3/8/8/3N4/8/8/8/4K3 w - - 0 1";
         let motifs = apply_and_detect(fen, "d5c7");
         assert!(motifs.contains(&TacticalMotif::Fork), "got {motifs:?}");
 
-        // Unsafe fork: knight jumps to c7 attacked by a Black bishop on d6 (wait: b6/d6? b8->c7 is pawn? No, Black pawns attack DOWN! Put Black bishop on a5 or knight on e6!).
-        // Here Black pawn on b6 attacks c5 (not c7); use a Black knight on e6 covering c7.
+        // Unsafe fork: Black knight on e6 legally captures on c7.
         let unsafe_fen = "r3k3/8/4n3/3N4/8/8/8/4K3 w - - 0 1";
         let unsafe_motifs = apply_and_detect(unsafe_fen, "d5c7");
         assert!(!unsafe_motifs.contains(&TacticalMotif::Fork), "got {unsafe_motifs:?}");
+
+        // Pinned "defender" on e6 (pinned to Black king e8 by White rook e1!) CANNOT capture c7!
+        let pinned_def_fen = "r3k3/8/4n3/3N4/8/8/8/4R1K1 w - - 0 1";
+        let pinned_motifs = apply_and_detect(pinned_def_fen, "d5c7");
+        assert!(
+            pinned_motifs.contains(&TacticalMotif::Fork),
+            "pinned defender should not prevent fork: got {pinned_motifs:?}"
+        );
     }
 
     #[test]
-    fn detects_absolute_pin_by_bishop() {
-        // White bishop moves b5 pinning knight on d7? Better: bishop d3 -> b5 pinning knight on c6 to king on e8.
+    fn detects_absolute_pin_and_ignores_dead_blocked_pawn_pin() {
         let fen = "4k3/8/2n5/8/8/3B4/8/4K3 w - - 0 1";
         let motifs = apply_and_detect(fen, "d3b5");
         assert!(motifs.contains(&TacticalMotif::Pin), "got {motifs:?}");
+        assert!(motifs.contains(&TacticalMotif::AbsolutePin), "got {motifs:?}");
+
+        // Queen moving behind a lone non-defending pawn in K+Q vs K+P endgame should NOT be called a pin.
+        let dead_pawn_fen = "8/7K/6P1/6k1/8/5q2/8/8 b - - 0 43";
+        let dead_motifs = apply_and_detect(dead_pawn_fen, "f3f5");
+        assert!(
+            !dead_motifs.contains(&TacticalMotif::Pin),
+            "dead blocked pawn should not trigger pin: got {dead_motifs:?}"
+        );
     }
 
     #[test]
-    fn detects_discovered_attack() {
-        // White bishop on e5 moves away, uncovering rook on e1 attacking Black queen on e8.
+    fn detects_discovered_attack_and_discovered_check() {
         let fen = "k3q3/8/8/4B3/8/8/8/4R1K1 w - - 0 1";
         let motifs = apply_and_detect(fen, "e5c7");
         assert!(motifs.contains(&TacticalMotif::Discovery), "got {motifs:?}");
+
+        let disc_check_fen = "4k3/8/8/4B3/8/8/8/4R1K1 w - - 0 1";
+        let dc_motifs = apply_and_detect(disc_check_fen, "e5g7");
+        assert!(dc_motifs.contains(&TacticalMotif::Discovery), "got {dc_motifs:?}");
+        assert!(
+            dc_motifs.contains(&TacticalMotif::DiscoveredCheck),
+            "got {dc_motifs:?}"
+        );
     }
 
     #[test]
-    fn detects_free_piece_capture_and_ignores_defended_trade() {
-        // Hanging Black rook on d5 captured by White knight.
+    fn detects_free_piece_and_filters_routine_recapture() {
         let free_fen = "4k3/8/8/3r4/5N2/8/8/4K3 w - - 0 1";
         assert!(apply_and_detect(free_fen, "f4d5").contains(&TacticalMotif::FreePiece));
 
-        // Defended knight trade (equal value, recaptured) should NOT count as free piece.
-        let trade_fen = "4k3/4p3/3n4/8/8/5N2/8/4K3 w - - 0 1";
-        let trade_fen2 = "4k3/8/4p3/3n4/5N2/8/8/4K3 w - - 0 1";
-        assert!(!apply_and_detect(trade_fen2, "f4d5").contains(&TacticalMotif::FreePiece));
-        let _ = trade_fen;
+        // Defended knight trade should NOT count as free piece.
+        let trade_fen = "4k3/8/4p3/3n4/5N2/8/8/4K3 w - - 0 1";
+        assert!(!apply_and_detect(trade_fen, "f4d5").contains(&TacticalMotif::FreePiece));
+
+        // Equal recapture (Black bishop just took our knight on f6, now White queen recaptures Qxf6)
+        // must NOT be labeled FreePiece!
+        let recap_pos = parse_fen_to_position("4k3/8/5b2/8/8/5Q2/8/4K3 w - - 0 10").unwrap();
+        let recap_mv = parse_uci_move(&recap_pos, "f3f6").unwrap();
+        let recap_motifs = detect_motifs_with_context(
+            &recap_pos,
+            recap_mv,
+            MoveTacticContext {
+                prev_capture_sq: Some(Square::F6),
+                prev_captured_val: 3,
+                pv_uci: None,
+            },
+        );
+        assert!(
+            !recap_motifs.contains(&TacticalMotif::FreePiece),
+            "equal recapture should not count as FreePiece: got {recap_motifs:?}"
+        );
     }
 
     #[test]
     fn detects_removes_defender() {
-        // Black knight on f6 defends rook on d5; White bishop on e5 captures f6,
-        // leaving rook on d5 attacked by White queen on d1 with no defender.
         let fen = "4k3/8/5n2/3rB3/8/8/8/3Q2K1 w - - 0 1";
         let motifs = apply_and_detect(fen, "e5f6");
-        assert!(motifs.contains(&TacticalMotif::RemovesDefender), "got {motifs:?}");
+        assert!(
+            motifs.contains(&TacticalMotif::RemovesDefender),
+            "got {motifs:?}"
+        );
     }
 
     #[test]
-    fn detects_trapped_piece() {
-        // White pawn pushes h2-h3 attacking Black bishop? Wait: use a classic trapped bishop corner:
-        // Black bishop on g4? Build a clean boxed-in knight on h8/h1 or bishop on a7:
-        // White bishop on c5 attacks Black rook on b8? No — simpler:
-        // Black bishop on a2, White pawns on b3/c2, White plays Kg1-f1 attacking? Better:
-        // Black knight on a8, White plays b5 -> wait, pawn attacks b7. Let's trap Black knight on h8:
-        // Black knight on h8 can only jump to f7 or g6 (both covered by White pawn e6/f5/h5) and White plays Kf7?
-        // Simplest: Black rook on h8 trapped on corner, White knight moves f7->? Wait:
-        // Black bishop on b8? Use Black bishop on g7? No: Black bishop on a6 attacked by pawn b5?
-        // Use a real geometric trap: Black bishop on b2, pawns block c3/a3, White moves king c1-b1 -> attacks b2, wait king takes.
-        // Here: Black knight on h7, f6/f8 covered by pawn g5 & rook g8? Better:
-        // White bishop attacks Black knight on a8 with pawns guarding b6 & c7:
-        // Black knight at a6 can go to b8, c7, c5, b4. Cover all with White pawns/pieces, and attack a6 with pawn b4->b5.
-        let fen = "4k3/8/n7/8/1P2Q3/2P5/8/4K3 w - - 0 1";
-        // From a6, knight escapes are b8 (attacked by Qe4? No), c7 (free), c5, b4. Put White pawn on d6 covering c7, d4 covering c5, queen e4 covering b4/b7, wait let's put simple pieces:
-        let trap_fen = "4k3/8/n2P4/8/1P1R4/8/2B5/4K3 w - - 0 1";
-        // b4-b5 attacks Na6. After b5:
-        // - b8: undefended? Wait: add White rook b-file? Use Black pawn on b7 blocking? Even cleaner:
-        let trap_fen2 = "4k3/1p6/n2P4/8/1P1R4/8/1R6/4K3 w - - 0 1";
-        // Wait: b7 blocks b8? No, knight jumps over b7! So put White Rook on b8? Put White pawns on a5, c5? No, b7 occupied by Black pawn doesn't block a6-b8; put Black's own rook on b8!
-        let trap_fen3 = "1r2k3/8/n2P4/3P4/1P1P4/8/8/4K3 w - - 0 1";
-        // After 1. b4-b5? Wait Black knight moves: b8 (occupied by Black rook), c7 (attacked by d6), c5 (attacked by d4), b4 (attacked? no, b4 vacated!). Add White pawn a3 guarding b4!
-        let trap_fen4 = "1r2k3/8/n2P4/8/1P1P4/P7/8/4K3 w - - 0 1";
-        let motifs = apply_and_detect(trap_fen4, "b4b5");
-        let _ = (fen, trap_fen, trap_fen2, trap_fen3);
+    fn detects_trapped_piece_with_2ply_legal_verification() {
+        // White plays b4-b5 (supported by a4!) trapping Black knight on a6:
+        // b8 is occupied by Black's own rook, c7/c5 covered by d6/d4 pawns, b4 covered by a3 pawn,
+        // and 1... Rxb5 loses the rook to 2. axb5!
+        let trap_fen = "1r2k3/8/n2P4/8/PP1P4/P7/8/4K3 w - - 0 1";
+        let motifs = apply_and_detect(trap_fen, "b4b5");
         assert!(motifs.contains(&TacticalMotif::TrappedPiece), "got {motifs:?}");
+
+        // Without the a4 pawn defending b5, Black has 1... Rxb5! saving the knight, so it's NOT trapped!
+        let escapable_fen = "1r2k3/8/n2P4/8/1P1P4/P7/8/4K3 w - - 0 1";
+        let escapable_motifs = apply_and_detect(escapable_fen, "b4b5");
+        assert!(
+            !escapable_motifs.contains(&TacticalMotif::TrappedPiece),
+            "1... Rxb5 rescues the knight, should not be trapped: got {escapable_motifs:?}"
+        );
+    }
+
+    #[test]
+    fn detects_pv_deflection_and_zwischenzug() {
+        // Textbook deflection/attraction sacrifice: 1. Bxf7+ Kxf7 2. Nd6+ forking Kf7 and Qc8!
+        let attract_fen = "2q1k3/5ppp/8/8/2B1N3/8/8/4K3 w - - 0 20";
+        let bpos = parse_fen_to_position(attract_fen).unwrap();
+        let bmv = parse_uci_move(&bpos, "c4f7").unwrap();
+        let motifs = detect_motifs_with_context(
+            &bpos,
+            bmv,
+            MoveTacticContext {
+                prev_capture_sq: None,
+                prev_captured_val: 0,
+                pv_uci: Some("c4f7 e8f7 e4d6"),
+            },
+        );
+        assert!(motifs.contains(&TacticalMotif::Deflection), "got {motifs:?}");
+        assert!(motifs.contains(&TacticalMotif::Fork), "got {motifs:?}");
+
+        // Zwischenzug: Black just captured on d4 (`prev_capture_sq = d4, val = 3`); instead of
+        // Qxd4 immediately, White plays intermediate check Bb5+ first, then Qxd4!
+        let zw_fen = "4k3/8/8/8/3n4/8/8/3QKB2 w - - 0 15";
+        let zpos = parse_fen_to_position(zw_fen).unwrap();
+        let zmv = parse_uci_move(&zpos, "f1b5").unwrap();
+        let zmotifs = detect_motifs_with_context(
+            &zpos,
+            zmv,
+            MoveTacticContext {
+                prev_capture_sq: Some(Square::D4),
+                prev_captured_val: 3,
+                pv_uci: Some("f1b5 e8e7 d1d4"),
+            },
+        );
+        assert!(
+            zmotifs.contains(&TacticalMotif::Zwischenzug),
+            "got {zmotifs:?}"
+        );
     }
 
     #[test]
     fn analyze_game_emits_found_missed_and_allowed_events() {
-        // White misses royal fork d5c7 (plays e1e2 instead, losing big eval)
         let fork_fen = "r3k3/8/8/3N4/8/8/8/4K3 w - - 0 1";
         let after_bad_fen = "r3k3/8/8/3N4/8/8/4K3/8 b - - 1 1";
         let plies = vec![
@@ -1600,6 +2090,7 @@ mod tests {
                 fen: fork_fen.into(),
                 played_uci: Some("e1e2".into()),
                 best_uci: Some("d5c7".into()),
+                pv_uci: Some("d5c7 e8d7 c7a8".into()),
                 eval_cp: Some(600),
                 mate_in: None,
             },
@@ -1608,6 +2099,7 @@ mod tests {
                 fen: after_bad_fen.into(),
                 played_uci: None,
                 best_uci: Some("a8a2".into()),
+                pv_uci: None,
                 eval_cp: Some(100),
                 mate_in: None,
             },
@@ -1622,13 +2114,13 @@ mod tests {
             "expected missed fork, got {events:?}"
         );
 
-        // Now White finds the fork and keeps eval!
         let found_plies = vec![
             TacticsPlyInput {
                 ply: 0,
                 fen: fork_fen.into(),
                 played_uci: Some("d5c7".into()),
                 best_uci: Some("d5c7".into()),
+                pv_uci: Some("d5c7 e8d7 c7a8".into()),
                 eval_cp: Some(600),
                 mate_in: None,
             },
@@ -1637,6 +2129,7 @@ mod tests {
                 fen: "r3k3/2N5/8/8/8/8/8/4K3 b - - 1 1".into(),
                 played_uci: None,
                 best_uci: Some("e8d7".into()),
+                pv_uci: None,
                 eval_cp: Some(600),
                 mate_in: None,
             },
@@ -1671,45 +2164,27 @@ mod tests {
 
     #[test]
     fn detects_new_major_and_specialized_motifs() {
-        // Double check: bishop moves off e5 uncovering rook e1 while bishop itself checks g8?
-        // White rook on e1, White bishop on e6, Black king on e8: Be6-f7+ isn't double check (g8? no, king e8).
-        // Use Bh6? No: White bishop on e5 -> f6+? f6 doesn't check e8! Use e5->d6? No.
-        // Knight discovers rook check AND checks: White rook e1, White knight e6 -> c7+ checks e8!
         let dc_fen = "4k3/8/4N3/8/8/8/8/4R1K1 w - - 0 1";
         assert!(apply_and_detect(dc_fen, "e6c7").contains(&TacticalMotif::DoubleCheck));
 
-        // Skewer: White rook moves a1 -> a8? Better: White bishop d3 -> b5? Black queen on e8, rook on h5?
-        // Simple rank skewer: White rook moves e2 -> a2? No: Black king e8, rook e5? White rook f1 -> e1 checks king e8, exposing undefended Black queen on e5?
-        // Wait: king is on e8, queen on e5 — e1 hits queen FIRST! Put king on e5 and queen on e8!
         let skewer_fen = "4q3/8/8/4k3/8/8/8/3R2K1 w - - 0 1";
         assert!(apply_and_detect(skewer_fen, "d1e1").contains(&TacticalMotif::Skewer));
 
-        // Weak back rank: White rook d1 -> d8+ against Black king g8 trapped behind f7/g7/h7 pawns.
         let br_fen = "6k1/5ppp/8/8/8/8/8/3R2K1 w - - 0 1";
         assert!(apply_and_detect(br_fen, "d1d8").contains(&TacticalMotif::WeakBackRank));
 
-        // Pawn fork: White pawn pushes e4 -> e5 (defended by d4) forking Black knight on d6 and bishop on f6.
         let pf_fen = "4k3/8/3n1b2/8/3PP3/8/8/4K3 w - - 0 1";
         assert!(apply_and_detect(pf_fen, "e4e5").contains(&TacticalMotif::PawnFork));
 
-        // Two rooks on 7th: White rook on a7 already; second rook moves d1 -> d7.
         let r7_fen = "4k3/R7/8/8/8/8/8/3R2K1 w - - 0 1";
         assert!(apply_and_detect(r7_fen, "d1d7").contains(&TacticalMotif::TwoRooksOn7th));
 
-        // Greek gift: White bishop d3 -> h7+ against Black castled king g8 with White queen present.
         let gg_fen = "6k1/5ppp/8/8/8/3B4/8/3Q2K1 w - - 0 1";
         assert!(apply_and_detect(gg_fen, "d3h7").contains(&TacticalMotif::GreekGift));
 
-        // Interference: Black rooks aligned on c-file? Put White bishop between Black rook d8 defending Black queen d5 attacked by White rook h5.
-        let int_fen = "3r2k1/8/8/3q3R/8/8/8/1B4K1 w - - 0 1";
-        let int_fen2 = "3r2k1/8/8/3q3R/8/8/4B3/6K1 w - - 0 1"; // wait Be2->d3 doesn't block d8-d5; use Bg4->d7!
-        let _ = int_fen2;
-        // Put White bishop on b5 -> d7 between Rd8 and Qd5 (wait: d7 is safe if defended by pawn e6!).
         let int_safe = "3r2k1/8/4P3/1B1q3R/8/8/8/6K1 w - - 0 1";
-        let _ = int_fen;
         assert!(apply_and_detect(int_safe, "b5d7").contains(&TacticalMotif::Interference));
 
-        // Underpromotion
         let up_fen = "7k/4P1pp/8/8/8/8/8/6K1 w - - 0 40";
         assert!(apply_and_detect(up_fen, "e7e8n").contains(&TacticalMotif::Underpromotion));
     }

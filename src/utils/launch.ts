@@ -26,6 +26,10 @@ export async function openCommandLineFile(
     }
 }
 
+function normalizeDeepLinkInput(raw: string): string {
+    return raw.trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
 export const handleDeepLink = async (
     urlStr: string,
     setTabs: React.Dispatch<React.SetStateAction<Tab[]>>,
@@ -33,26 +37,38 @@ export const handleDeepLink = async (
     navigateToBoard: () => Promise<unknown>,
 ) => {
     let notificationShown = false;
+    const cleaned = normalizeDeepLinkInput(urlStr);
     try {
-        const url = new URL(urlStr);
-        if (url.protocol !== "encroissant:") return;
+        const url = new URL(cleaned);
+        if (url.protocol.toLowerCase() !== "encroissant:") return;
 
-        if (url.host === "import") {
-            const gameUrl = url.searchParams.get("url");
-            if (!gameUrl) {
+        const hostSegment = (url.host || url.hostname || "").toLowerCase();
+        const pathSegments = url.pathname.replace(/^\/+/, "").split("/").filter(Boolean);
+        const action = hostSegment || (pathSegments[0] ?? "").toLowerCase();
+
+        if (action === "import") {
+            const directPgn = url.searchParams.get("pgn");
+            let gameUrl = url.searchParams.get("url");
+            if (!gameUrl && !directPgn && pathSegments.length > 1) {
+                const candidate = decodeURIComponent(pathSegments.slice(1).join("/"));
+                if (/^https?:\/\//i.test(candidate)) {
+                    gameUrl = candidate;
+                }
+            }
+            if (!gameUrl && !directPgn) {
                 throw new Error("No URL parameter provided in encroissant://import");
             }
 
             notifications.show({
                 title: "Importing game",
-                message: `Loading game from ${gameUrl}...`,
+                message: gameUrl ? `Loading game from ${gameUrl}...` : "Loading imported PGN...",
                 loading: true,
                 autoClose: false,
                 id: "importing-game-link",
             });
             notificationShown = true;
 
-            const pgn = await getGameFromUrl(gameUrl);
+            const pgn = directPgn ?? (await getGameFromUrl(gameUrl!));
             if (!pgn) {
                 throw new Error("No PGN data found");
             }
@@ -82,7 +98,7 @@ export const handleDeepLink = async (
             });
         }
     } catch (e) {
-        error(`Failed to handle deep link URL: ${urlStr} - ${e}`);
+        error(`Failed to handle deep link URL: ${cleaned} - ${e}`);
         const errorMessage = e instanceof Error ? e.message : String(e);
         if (notificationShown) {
             notifications.update({

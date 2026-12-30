@@ -1,14 +1,19 @@
 import {
   Autocomplete,
+  Badge,
   Button,
+  Card,
   Checkbox,
   Group,
   InputWrapper,
+  Loader,
   Modal,
   Stack,
+  Switch,
+  Text,
   TextInput,
 } from "@mantine/core";
-import { IconPlus } from "@tabler/icons-react";
+import { IconPlus, IconRefresh } from "@tabler/icons-react";
 import { listen } from "@tauri-apps/api/event";
 import { useAtom, useAtomValue } from "jotai";
 import { useEffect, useRef, useState } from "react";
@@ -17,6 +22,12 @@ import useSWR from "swr";
 import type { DatabaseInfo } from "@/bindings";
 import { commands } from "@/bindings";
 import { sessionsAtom } from "@/state/atoms";
+import {
+  accountSyncStateAtom,
+  autoAccountSyncAtom,
+  makeAccountKey,
+  syncAllAccountsAndAnalyze,
+} from "@/utils/accountSync";
 import { getChessComAccount } from "@/utils/chess.com/api";
 import { getDatabases } from "@/utils/db";
 import { getLichessAccount } from "@/utils/lichess/api";
@@ -28,6 +39,8 @@ import LichessLogo from "./LichessLogo";
 function Accounts() {
   const { t } = useTranslation();
   const [sessions, setSessions] = useAtom(sessionsAtom);
+  const [autoSync, setAutoSync] = useAtom(autoAccountSyncAtom);
+  const syncState = useAtomValue(accountSyncStateAtom);
   const isListening = useRef(false);
   const { data: databases = [], mutate } = useSWR("databases", () => getDatabases());
   const setDatabases: React.Dispatch<React.SetStateAction<DatabaseInfo[]>> = (update) =>
@@ -71,6 +84,12 @@ function Accounts() {
       return;
     }
     addChessComSession(p, { username, stats });
+    window.setTimeout(() => {
+      void syncAllAccountsAndAnalyze({
+        forceDownload: true,
+        targetAccountKey: makeAccountKey("chesscom", username),
+      });
+    }, 150);
   }
 
   async function addLichessNoLogin(player: string, username: string) {
@@ -78,6 +97,12 @@ function Accounts() {
     const account = await getLichessAccount({ username });
     if (!account) return;
     addLichessSession(p, { username, account });
+    window.setTimeout(() => {
+      void syncAllAccountsAndAnalyze({
+        forceDownload: true,
+        targetAccountKey: makeAccountKey("lichess", account.username),
+      });
+    }, 150);
   }
 
   async function onLichessAuthentication(token: string) {
@@ -88,6 +113,12 @@ function Accounts() {
     const username = account.username;
     const p = player !== "" ? player : username;
     addLichessSession(p, { accessToken: token, username: username, account });
+    window.setTimeout(() => {
+      void syncAllAccountsAndAnalyze({
+        forceDownload: true,
+        targetAccountKey: makeAccountKey("lichess", username),
+      });
+    }, 150);
   }
 
   async function addLichess(player: string, username: string, withLogin: boolean) {
@@ -113,6 +144,49 @@ function Accounts() {
 
   return (
     <>
+      {sessions.length > 0 && (
+        <Card withBorder radius="md" p="sm" mb="xs">
+          <Group justify="space-between" wrap="wrap" gap="xs">
+            <Group gap="sm">
+              <Switch
+                size="sm"
+                checked={autoSync}
+                onChange={(e) => setAutoSync(e.currentTarget.checked)}
+                label="Auto-sync Elo, games & tactics"
+              />
+              {syncState.running ? (
+                <Badge
+                  color="violet"
+                  variant="light"
+                  leftSection={<Loader size={10} color="violet" />}
+                >
+                  {syncState.message || "Syncing…"}
+                </Badge>
+              ) : syncState.message ? (
+                <Badge
+                  color={syncState.stage === "error" ? "red" : "teal"}
+                  variant="light"
+                >
+                  {syncState.message}
+                </Badge>
+              ) : (
+                <Text size="xs" c="dimmed">
+                  Automatically updates Elo, downloads new games, analyzes & calculates tactics
+                </Text>
+              )}
+            </Group>
+            <Button
+              size="xs"
+              variant="light"
+              loading={syncState.running}
+              leftSection={<IconRefresh size={14} />}
+              onClick={() => void syncAllAccountsAndAnalyze({ forceDownload: true })}
+            >
+              Sync & analyze now
+            </Button>
+          </Group>
+        </Card>
+      )}
       <AccountCards
         databases={databases}
         setDatabases={setDatabases}

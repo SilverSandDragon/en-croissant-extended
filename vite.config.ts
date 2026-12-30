@@ -34,7 +34,10 @@ export default defineConfig({
     build: {
         minify: isDebug ? false : "esbuild",
         sourcemap: isDebug ? "inline" : false,
-        target: process.env.TAURI_ENV_PLATFORM == "windows" ? "chrome105" : "safari13",
+        target:
+            process.env.TAURI_ENV_PLATFORM == "windows" || os.platform() === "win32"
+                ? "chrome105"
+                : "safari15",
     },
     resolve: {
         alias: {

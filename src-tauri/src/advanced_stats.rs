@@ -1264,7 +1264,7 @@ pub fn compute_missing_tactics_in_db(
 
     {
         let mut stmt = connection.prepare(
-            "SELECT game_id, game_fingerprint, run_id, ply, fen, played_uci, best_uci, eval_cp, mate_in
+            "SELECT game_id, game_fingerprint, run_id, ply, fen, played_uci, best_uci, pv_uci, eval_cp, mate_in
              FROM reviewed_plies
              WHERE source_database = ?1
              ORDER BY game_id ASC, run_id ASC, ply ASC",
@@ -1278,18 +1278,21 @@ pub fn compute_missing_tactics_in_db(
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i32>>(7)?,
+                row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<i32>>(8)?,
+                row.get::<_, Option<i32>>(9)?,
             ))
         })?;
         for row in rows {
-            let (game_id, fp, run_id, ply, fen, played_uci, best_uci, eval_cp, mate_in) = row?;
+            let (game_id, fp, run_id, ply, fen, played_uci, best_uci, pv_uci, eval_cp, mate_in) =
+                row?;
             if let Some(plies) = pending_keys.get_mut(&(game_id, fp, run_id)) {
                 plies.push(TacticsPlyInput {
                     ply,
                     fen,
                     played_uci,
                     best_uci,
+                    pv_uci: pv_uci.filter(|s| !s.is_empty()),
                     eval_cp,
                     mate_in,
                 });

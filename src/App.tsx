@@ -12,6 +12,7 @@ import {
 import { Notifications } from "@mantine/notifications";
 import { createRouter, RouterProvider } from "@tanstack/react-router";
 import { getMatches } from "@tauri-apps/plugin-cli";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { attachConsole, error, info, warn } from "@tauri-apps/plugin-log";
 import { getDefaultStore, useAtom, useAtomValue, useSetAtom } from "jotai";
@@ -53,6 +54,7 @@ import "mantine-datatable/styles.css";
 import "@/styles/global.css";
 
 import { commands } from "./bindings";
+import { autoAccountSyncAtom, syncAllAccountsAndAnalyze } from "./utils/accountSync";
 import { handleDeepLink, openCommandLineFile } from "./utils/launch";
 
 const colorSchemeManager = localStorageColorSchemeManager({
@@ -188,27 +190,75 @@ function useAppStartup() {
       }
 
       let unlistenDeepLink: (() => void) | undefined;
+      let unlistenForwardedDeepLink: (() => void) | undefined;
+      const recentDeepLinks = new Map<string, number>();
+      const dispatchDeepLink = (rawUrl: string | null | undefined) => {
+        if (!rawUrl) return;
+        const normalized = rawUrl.trim().replace(/^["']+|["']+$/g, "").trim();
+        if (!normalized) return;
+        const now = Date.now();
+        const lastSeen = recentDeepLinks.get(normalized) ?? 0;
+        if (now - lastSeen < 2500) return;
+        recentDeepLinks.set(normalized, now);
+        void handleDeepLink(normalized, setTabs, setActiveTab, navigateToBoard);
+      };
+
+      try {
+        unlistenForwardedDeepLink = await listen<string>("open-deep-link", ({ payload }) => {
+          dispatchDeepLink(payload);
+        });
+      } catch (e) {
+        warn(`Failed to setup forwarded deep-link listener: ${e}`);
+      }
+
+      try {
+        const startupUrl = await invoke<string | null>("get_startup_deep_link");
+        if (startupUrl) {
+          dispatchDeepLink(startupUrl);
+        }
+      } catch (e) {
+        warn(`Failed to query startup deep link: ${e}`);
+      }
+
       try {
         const initialUrls = await getCurrent();
         if (initialUrls && initialUrls.length > 0) {
           for (const url of initialUrls) {
-            void handleDeepLink(url, setTabs, setActiveTab, navigateToBoard);
+            dispatchDeepLink(url);
           }
         }
 
         unlistenDeepLink = await onOpenUrl((urls) => {
           for (const url of urls) {
-            void handleDeepLink(url, setTabs, setActiveTab, navigateToBoard);
+            dispatchDeepLink(url);
           }
         });
       } catch (e) {
         warn(`Failed to setup deep links: ${e}`);
       }
 
+      const startupSyncTimer = window.setTimeout(() => {
+        if (store.get(autoAccountSyncAtom)) {
+          void syncAllAccountsAndAnalyze({ silent: true });
+        }
+      }, 2500);
+
+      const periodicSyncTimer = window.setInterval(
+        () => {
+          if (store.get(autoAccountSyncAtom)) {
+            void syncAllAccountsAndAnalyze({ silent: true });
+          }
+        },
+        15 * 60 * 1000,
+      );
+
       return () => {
+        window.clearTimeout(startupSyncTimer);
+        window.clearInterval(periodicSyncTimer);
         unlistenFile();
         if (detach) detach();
         if (unlistenDeepLink) unlistenDeepLink();
+        if (unlistenForwardedDeepLink) unlistenForwardedDeepLink();
       };
     };
 

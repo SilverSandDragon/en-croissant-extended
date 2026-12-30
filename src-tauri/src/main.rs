@@ -21,6 +21,7 @@ mod fs;
 mod lexer;
 mod oauth;
 mod opening;
+mod opening_courses;
 mod pgn;
 mod progress;
 mod puzzle;
@@ -109,7 +110,27 @@ async fn close_splashscreen(window: Window) -> Result<(), String> {
     Ok(())
 }
 
+pub fn deep_link_from_args(args: &[String]) -> Option<String> {
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim().trim_matches('"').trim_matches('\'').trim();
+        if trimmed.to_ascii_lowercase().starts_with("encroissant:") {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_startup_deep_link() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    deep_link_from_args(&args)
+}
+
 pub fn file_from_args(args: &[String], cwd: &str) -> Option<String> {
+    if deep_link_from_args(args).is_some() {
+        return None;
+    }
     let mut args = args.iter().skip(1);
     let first = args.next()?;
     let file = if first == "--" {
@@ -134,6 +155,7 @@ fn main() {
     let specta_builder = tauri_specta::Builder::new()
         .commands(tauri_specta::collect_commands!(
             close_splashscreen,
+            get_startup_deep_link,
             vision::recognize_chess_image,
             get_best_moves,
             analyze_game,
@@ -149,6 +171,8 @@ fn main() {
             advanced_stats_learning::get_learning_plan,
             advanced_stats_learning::get_custom_puzzles,
             advanced_stats_learning::get_opening_practice_lines,
+            opening_courses::list_opening_courses,
+            opening_courses::get_opening_course,
             advanced_stats_time::get_time_stats,
             move_explain::explain_game_moves,
             cancel_analysis,
@@ -242,7 +266,12 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            if let Some(file) = file_from_args(&args, &cwd) {
+            if let Some(deep_link_url) = deep_link_from_args(&args) {
+                log::info!("Forwarding deep link from secondary instance: {deep_link_url}");
+                if let Err(err) = app.emit("open-deep-link", deep_link_url) {
+                    log::error!("Failed to forward deep-link URL: {err}");
+                }
+            } else if let Some(file) = file_from_args(&args, &cwd) {
                 if let Err(err) = app.emit_to("main", "open-cli-file", file) {
                     log::error!("Failed to forward command-line file: {err}");
                 }
@@ -365,4 +394,33 @@ fn is_bmi2_compatible() -> bool {
 fn memory_size() -> u32 {
     let total_bytes = sysinfo::System::new_all().total_memory();
     (total_bytes / 1024 / 1024) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deep_link_from_args, file_from_args};
+
+    #[test]
+    fn extracts_deep_link_across_cli_arg_shapes() {
+        let direct = vec![
+            "en-croissant.exe".to_string(),
+            "encroissant://import?url=https%3A%2F%2Fwww.chess.com%2Fgame%2Flive%2F123".to_string(),
+        ];
+        assert_eq!(
+            deep_link_from_args(&direct).as_deref(),
+            Some("encroissant://import?url=https%3A%2F%2Fwww.chess.com%2Fgame%2Flive%2F123")
+        );
+        assert_eq!(file_from_args(&direct, "C:\\"), None);
+
+        let with_separator_and_quotes = vec![
+            "en-croissant.exe".to_string(),
+            "--".to_string(),
+            "\"encroissant://import?url=https%3A%2F%2Flichess.org%2FAbCdEfGh\"".to_string(),
+        ];
+        assert_eq!(
+            deep_link_from_args(&with_separator_and_quotes).as_deref(),
+            Some("encroissant://import?url=https%3A%2F%2Flichess.org%2FAbCdEfGh")
+        );
+        assert_eq!(file_from_args(&with_separator_and_quotes, "C:\\"), None);
+    }
 }
