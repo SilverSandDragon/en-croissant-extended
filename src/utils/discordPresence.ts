@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef } from "react";
 import {
   currentTabAtom,
   discordClientIdAtom,
+  discordLiveBrowserMatchAtom,
   discordPresenceEnabledAtom,
   discordShowRatingAtom,
   sessionsAtom,
@@ -13,11 +14,22 @@ import { accountSyncStateAtom } from "@/utils/accountSync";
 import type { Session } from "@/utils/session";
 import type { Tab } from "@/utils/tabs";
 
+export type LiveMatchSummary = {
+  site: string;
+  details: string;
+  stateText: string;
+  watchUrl: string | null;
+  isGameOver: boolean;
+};
+
 export type DiscordConnectionStatus = {
   enabled: boolean;
+  liveMatchEnabled: boolean;
   connected: boolean;
   usingCustomClientId: boolean;
+  bridgePort: number;
   logoUrl: string;
+  activeLiveMatch: LiveMatchSummary | null;
   lastError: string | null;
 };
 
@@ -207,6 +219,7 @@ export function useDiscordActivityPreview(): DiscordActivitySnapshot {
 
 export function useDiscordPresence() {
   const enabled = useAtomValue(discordPresenceEnabledAtom);
+  const liveMatchEnabled = useAtomValue(discordLiveBrowserMatchAtom);
   const clientId = useAtomValue(discordClientIdAtom);
   const snapshot = useDiscordActivityPreview();
   const lastModeRef = useRef<string | null>(null);
@@ -222,6 +235,7 @@ export function useDiscordPresence() {
     const timer = window.setTimeout(() => {
       void invoke<DiscordConnectionStatus>("update_discord_presence", {
         enabled,
+        liveMatchEnabled,
         clientId: clientId.trim() ? clientId.trim() : null,
         details: snapshot.details,
         stateText: snapshot.stateText,
@@ -232,5 +246,12 @@ export function useDiscordPresence() {
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [enabled, clientId, snapshot.modeKey, snapshot.details, snapshot.stateText]);
+  }, [
+    enabled,
+    liveMatchEnabled,
+    clientId,
+    snapshot.modeKey,
+    snapshot.details,
+    snapshot.stateText,
+  ]);
 }

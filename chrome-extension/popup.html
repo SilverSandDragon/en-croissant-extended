@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>En Croissant Extended</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 280px;
+        background: #141517;
+        color: #e9ecef;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .header img {
+        width: 36px;
+        height: 36px;
+        border-radius: 8px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .sub {
+        font-size: 11px;
+        color: #909296;
+      }
+      .card {
+        background: #1a1b1e;
+        border: 1px solid #2c2e33;
+        border-radius: 8px;
+        padding: 10px 12px;
+        margin-bottom: 8px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12px;
+        margin-bottom: 6px;
+      }
+      .row:last-child {
+        margin-bottom: 0;
+      }
+      .badge {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .ok {
+        background: rgba(18, 184, 134, 0.18);
+        color: #38d9a9;
+      }
+      .warn {
+        background: rgba(250, 176, 5, 0.18);
+        color: #ffd43b;
+      }
+      .match {
+        font-size: 12px;
+        color: #d0bfff;
+        margin-top: 4px;
+      }
+      .hint {
+        font-size: 11px;
+        color: #909296;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <img src="icons/128.png" alt="En Croissant" />
+      <div>
+        <div class="title">En Croissant Extended</div>
+        <div class="sub">Game Importer &amp; Live Discord RPC</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <span>Desktop App</span>
+        <span id="app-status" class="badge warn">Checking…</span>
+      </div>
+      <div class="row">
+        <span>Discord RPC</span>
+        <span id="discord-status" class="badge warn">Checking…</span>
+      </div>
+      <div id="live-match-box" class="match" style="display: none"></div>
+    </div>
+    <div class="hint">
+      Live Chess.com &amp; Lichess games automatically stream to Discord while En Croissant Extended is open.
+    </div>
+    <script src="src/popup.js"></script>
+  </body>
+</html>

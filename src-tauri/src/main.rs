@@ -345,6 +345,7 @@ fn main() {
             }
 
             autostart::refresh_autostart_path_if_enabled();
+            discord::start_live_match_bridge(app.handle().clone(), state.discord.clone());
 
             // #[cfg(any(windows, target_os = "macos"))]
             // set_shadow(&app.get_webview_window("main").unwrap(), true).unwrap();

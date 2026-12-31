@@ -237,6 +237,20 @@ function useAppStartup() {
         warn(`Failed to setup deep links: ${e}`);
       }
 
+      let unlistenBrowserGameFinished: (() => void) | undefined;
+      let postGameSyncTimer: number | undefined;
+      try {
+        unlistenBrowserGameFinished = await listen<string>("browser-game-finished", () => {
+          if (!store.get(autoAccountSyncAtom)) return;
+          if (postGameSyncTimer) window.clearTimeout(postGameSyncTimer);
+          postGameSyncTimer = window.setTimeout(() => {
+            void syncAllAccountsAndAnalyze({ silent: true, forceDownload: true });
+          }, 4500);
+        });
+      } catch (e) {
+        warn(`Failed to setup browser-game-finished listener: ${e}`);
+      }
+
       const startupSyncTimer = window.setTimeout(() => {
         if (store.get(autoAccountSyncAtom)) {
           void syncAllAccountsAndAnalyze({ silent: true });
@@ -253,12 +267,14 @@ function useAppStartup() {
       );
 
       return () => {
+        if (postGameSyncTimer) window.clearTimeout(postGameSyncTimer);
         window.clearTimeout(startupSyncTimer);
         window.clearInterval(periodicSyncTimer);
         unlistenFile();
         if (detach) detach();
         if (unlistenDeepLink) unlistenDeepLink();
         if (unlistenForwardedDeepLink) unlistenForwardedDeepLink();
+        if (unlistenBrowserGameFinished) unlistenBrowserGameFinished();
       };
     };
 

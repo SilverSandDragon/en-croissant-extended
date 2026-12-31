@@ -45,6 +45,7 @@ import {
   autoSaveAtom,
   defaultPanelTabAtom,
   discordClientIdAtom,
+  discordLiveBrowserMatchAtom,
   discordPresenceEnabledAtom,
   discordShowRatingAtom,
   enableBoardScrollAtom,
@@ -147,6 +148,7 @@ function SettingRow({
 
 function DiscordPresencePreviewCard() {
   const enabled = useAtomValue(discordPresenceEnabledAtom);
+  const liveMatchEnabled = useAtomValue(discordLiveBrowserMatchAtom);
   const clientId = useAtomValue(discordClientIdAtom);
   const preview = useDiscordActivityPreview();
   const [status, setStatus] = useState<DiscordConnectionStatus | null>(null);
@@ -162,12 +164,16 @@ function DiscordPresencePreviewCard() {
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 2500);
+    const id = window.setInterval(() => void poll(), 2000);
     return () => {
       active = false;
       window.clearInterval(id);
     };
-  }, [enabled, clientId, preview.details, preview.stateText]);
+  }, [enabled, liveMatchEnabled, clientId, preview.details, preview.stateText]);
+
+  const activeLive = liveMatchEnabled ? status?.activeLiveMatch : null;
+  const shownDetails = activeLive ? activeLive.details : preview.details;
+  const shownState = activeLive ? activeLive.stateText : preview.stateText;
 
   return (
     <Card
@@ -180,7 +186,7 @@ function DiscordPresencePreviewCard() {
         borderColor: "rgba(88, 101, 242, 0.35)",
       }}
     >
-      <Stack gap="sm" maw={340}>
+      <Stack gap="sm" maw={360}>
         <Group gap="xs">
           <Text size="xs" fw={700} tt="uppercase" c="indigo.3">
             Playing
@@ -196,6 +202,11 @@ function DiscordPresencePreviewCard() {
           ) : (
             <Badge size="xs" color="yellow" variant="light">
               Waiting for Discord Desktop…
+            </Badge>
+          )}
+          {activeLive && (
+            <Badge size="xs" color="green" variant="filled">
+              Live {activeLive.site}
             </Badge>
           )}
         </Group>
@@ -216,27 +227,42 @@ function DiscordPresencePreviewCard() {
               En Croissant Extended
             </Text>
             <Text size="xs" c="gray.3">
-              {preview.details}
+              {shownDetails}
             </Text>
             <Text size="xs" c="dimmed">
-              {preview.stateText}
+              {shownState}
             </Text>
           </Stack>
         </Group>
-        <Button
-          size="xs"
-          variant="default"
-          fullWidth
-          onClick={() =>
-            void openUrl("https://github.com/SilverSandDragon/en-croissant-extended")
-          }
-        >
-          Get En Croissant Extended
-        </Button>
+        <Stack gap={6}>
+          {activeLive?.watchUrl && (
+            <Button
+              size="xs"
+              variant="default"
+              fullWidth
+              onClick={() => activeLive.watchUrl && void openUrl(activeLive.watchUrl)}
+            >
+              Watch Live Game
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="default"
+            fullWidth
+            onClick={() =>
+              void openUrl("https://github.com/SilverSandDragon/en-croissant-extended")
+            }
+          >
+            Get En Croissant Extended
+          </Button>
+        </Stack>
       </Stack>
       <Text size="xs" c="dimmed" mt="xs">
+        {status?.bridgePort
+          ? `Companion extension bridge listening on 127.0.0.1:${status.bridgePort}. `
+          : ""}
         Note: Discord hides Rich Presence buttons when viewing your own profile popout, while
-        friends and other Discord users see the clickable "Get En Croissant Extended" button.
+        friends and other Discord users see the clickable buttons.
       </Text>
       {enabled && status?.lastError && !status.connected && (
         <Text size="xs" c="dimmed" mt={4}>
@@ -863,6 +889,15 @@ export default function Page() {
           "Show your live En Croissant activity and the En Croissant logo on your Discord profile",
         keywords: ["discord", "rich presence", "rpc", "status", "activity", "logo"],
         render: () => <SettingsSwitch atom={discordPresenceEnabledAtom} />,
+      },
+      {
+        id: "discord-live-browser-match",
+        category: "discord",
+        title: "Show Live Browser Games (Chess.com & Lichess)",
+        description:
+          "Automatically show your live Chess.com & Lichess games, opponent, clock, turn, and Watch button on Discord via the En Croissant Extended Chrome extension",
+        keywords: ["discord", "chess.com", "lichess", "live", "browser", "extension", "match"],
+        render: () => <SettingsSwitch atom={discordLiveBrowserMatchAtom} />,
       },
       {
         id: "discord-show-rating",

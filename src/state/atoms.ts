@@ -260,6 +260,12 @@ export const discordPresenceEnabledAtom = atomWithStorage<boolean>(
     undefined,
     { getOnInit: true },
 );
+export const discordLiveBrowserMatchAtom = atomWithStorage<boolean>(
+    "discord-live-browser-match",
+    true,
+    undefined,
+    { getOnInit: true },
+);
 export const discordShowRatingAtom = atomWithStorage<boolean>(
     "discord-show-rating",
     true,
