@@ -254,6 +254,21 @@ export const showTabBarAtom = atomWithStorage<boolean>("show-tabbar", true);
 export const telemetryEnabledAtom = atomWithStorage<boolean>("telemetry-enabled", true, undefined, {
     getOnInit: true,
 });
+export const discordPresenceEnabledAtom = atomWithStorage<boolean>(
+    "discord-presence-enabled",
+    true,
+    undefined,
+    { getOnInit: true },
+);
+export const discordShowRatingAtom = atomWithStorage<boolean>(
+    "discord-show-rating",
+    true,
+    undefined,
+    { getOnInit: true },
+);
+export const discordClientIdAtom = atomWithStorage<string>("discord-client-id", "", undefined, {
+    getOnInit: true,
+});
 
 // Recent Files
 

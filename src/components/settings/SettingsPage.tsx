@@ -1,5 +1,7 @@
 import {
   ActionIcon,
+  Badge,
+  Button,
   Card,
   Group,
   ScrollArea,
@@ -15,8 +17,10 @@ import {
 import { useHotkeys } from "@mantine/hooks";
 import {
   IconBook,
+  IconBrandDiscord,
   IconBrush,
   IconChess,
+  IconDeviceDesktop,
   IconFlag,
   IconFolder,
   IconKeyboard,
@@ -26,17 +30,23 @@ import {
   IconShield,
   IconVolume,
 } from "@tabler/icons-react";
+import { notifications } from "@mantine/notifications";
 import { useLoaderData } from "@tanstack/react-router";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useAtom } from "jotai";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { useAtom, useAtomValue } from "jotai";
 import { RESET } from "jotai/utils";
 import posthog from "posthog-js";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   autoPromoteAtom,
   autoSaveAtom,
   defaultPanelTabAtom,
+  discordClientIdAtom,
+  discordPresenceEnabledAtom,
+  discordShowRatingAtom,
   enableBoardScrollAtom,
   eraseDrawablesOnClickAtom,
   forcedEnPassantAtom,
@@ -64,6 +74,11 @@ import {
   telemetryEnabledAtom,
 } from "@/state/atoms";
 import { keyMapAtom } from "@/state/keybinds";
+import { autoAccountSyncAtom } from "@/utils/accountSync";
+import {
+  type DiscordConnectionStatus,
+  useDiscordActivityPreview,
+} from "@/utils/discordPresence";
 import FileInput from "../common/FileInput";
 import BoardSelect from "./BoardSelect";
 import ColorControl from "./ColorControl";
@@ -87,6 +102,8 @@ type SettingCategory =
   | "keybinds"
   | "directories"
   | "repertoire"
+  | "discord"
+  | "system"
   | "privacy";
 
 interface SettingItem {
@@ -125,6 +142,169 @@ function SettingRow({
       </div>
       {children}
     </Group>
+  );
+}
+
+function DiscordPresencePreviewCard() {
+  const enabled = useAtomValue(discordPresenceEnabledAtom);
+  const clientId = useAtomValue(discordClientIdAtom);
+  const preview = useDiscordActivityPreview();
+  const [status, setStatus] = useState<DiscordConnectionStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await invoke<DiscordConnectionStatus>("get_discord_status");
+        if (active) setStatus(res);
+      } catch {
+        // Ignore
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 2500);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [enabled, clientId, preview.details, preview.stateText]);
+
+  return (
+    <Card
+      withBorder
+      radius="md"
+      p="md"
+      mb="md"
+      style={{
+        background: "linear-gradient(135deg, rgba(88, 101, 242, 0.12), rgba(20, 21, 23, 0.75))",
+        borderColor: "rgba(88, 101, 242, 0.35)",
+      }}
+    >
+      <Stack gap="sm" maw={340}>
+        <Group gap="xs">
+          <Text size="xs" fw={700} tt="uppercase" c="indigo.3">
+            Playing
+          </Text>
+          {!enabled ? (
+            <Badge size="xs" color="gray" variant="light">
+              Disabled
+            </Badge>
+          ) : status?.connected ? (
+            <Badge size="xs" color="teal" variant="light">
+              Connected to Discord
+            </Badge>
+          ) : (
+            <Badge size="xs" color="yellow" variant="light">
+              Waiting for Discord Desktop…
+            </Badge>
+          )}
+        </Group>
+        <Group gap="md" wrap="nowrap">
+          <img
+            src="/logo.png"
+            alt="En Croissant Extended"
+            width={60}
+            height={60}
+            style={{
+              borderRadius: 12,
+              boxShadow: "0 4px 14px rgba(0, 0, 0, 0.35)",
+              flexShrink: 0,
+            }}
+          />
+          <Stack gap={2}>
+            <Text fw={700} size="sm">
+              En Croissant Extended
+            </Text>
+            <Text size="xs" c="gray.3">
+              {preview.details}
+            </Text>
+            <Text size="xs" c="dimmed">
+              {preview.stateText}
+            </Text>
+          </Stack>
+        </Group>
+        <Button
+          size="xs"
+          variant="default"
+          fullWidth
+          onClick={() =>
+            void openUrl("https://github.com/SilverSandDragon/en-croissant-extended")
+          }
+        >
+          Get En Croissant Extended
+        </Button>
+      </Stack>
+      <Text size="xs" c="dimmed" mt="xs">
+        Note: Discord hides Rich Presence buttons when viewing your own profile popout, while
+        friends and other Discord users see the clickable "Get En Croissant Extended" button.
+      </Text>
+      {enabled && status?.lastError && !status.connected && (
+        <Text size="xs" c="dimmed" mt={4}>
+          Status: {status.lastError} (automatically connects as soon as Discord is open)
+        </Text>
+      )}
+    </Card>
+  );
+}
+
+function DiscordClientIdInput() {
+  const [clientId, setClientId] = useAtom(discordClientIdAtom);
+  return (
+    <TextInput
+      w={260}
+      placeholder="Default (built-in)"
+      value={clientId}
+      onChange={(e) => setClientId(e.currentTarget.value)}
+    />
+  );
+}
+
+function AutostartSwitch() {
+  const { t } = useTranslation();
+  const [enabled, setEnabled] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    invoke<boolean>("get_autostart_enabled")
+      .then((res) => {
+        if (active) setEnabled(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <Switch
+      onLabel={t("Common.On")}
+      offLabel={t("Common.Off")}
+      size="lg"
+      checked={enabled}
+      disabled={loading}
+      onChange={async (event) => {
+        const next = event.currentTarget.checked;
+        setEnabled(next);
+        try {
+          const confirmed = await invoke<boolean>("set_autostart_enabled", { enabled: next });
+          setEnabled(confirmed);
+        } catch (e) {
+          setEnabled(!next);
+          notifications.show({
+            title: "Failed to update startup setting",
+            message: e instanceof Error ? e.message : String(e),
+            color: "red",
+          });
+        }
+      }}
+      styles={{
+        track: { cursor: loading ? "wait" : "pointer" },
+      }}
+    />
   );
 }
 
@@ -674,6 +854,52 @@ export default function Page() {
           />
         ),
       },
+      // Discord Rich Presence settings
+      {
+        id: "discord-rich-presence",
+        category: "discord",
+        title: "Discord Rich Presence",
+        description:
+          "Show your live En Croissant activity and the En Croissant logo on your Discord profile",
+        keywords: ["discord", "rich presence", "rpc", "status", "activity", "logo"],
+        render: () => <SettingsSwitch atom={discordPresenceEnabledAtom} />,
+      },
+      {
+        id: "discord-show-rating",
+        category: "discord",
+        title: "Show Username & Rating on Discord",
+        description:
+          "Include your linked Chess.com or Lichess username and top rating in your Discord activity subtitle",
+        keywords: ["discord", "rating", "elo", "username", "privacy"],
+        render: () => <SettingsSwitch atom={discordShowRatingAtom} />,
+      },
+      {
+        id: "discord-client-id",
+        category: "discord",
+        title: "Custom Discord Application ID (Optional)",
+        description:
+          "Works immediately out of the box. Optionally paste an Application ID from an app named 'En Croissant' at discord.com/developers/applications for a custom top header.",
+        keywords: ["discord", "client id", "application id", "rpc"],
+        render: () => <DiscordClientIdInput />,
+      },
+      // System & Startup settings
+      {
+        id: "start-on-pc-startup",
+        category: "system",
+        title: "Start on PC Startup",
+        description: "Automatically launch En Croissant Extended when you sign in to your computer",
+        keywords: ["startup", "boot", "launch", "autostart", "windows", "pc", "login", "system"],
+        render: () => <AutostartSwitch />,
+      },
+      {
+        id: "auto-account-sync-startup",
+        category: "system",
+        title: "Auto-Sync Elo, Games & Tactics",
+        description:
+          "Automatically refresh linked Chess.com / Lichess ratings, download new games, and calculate tactics in the background",
+        keywords: ["sync", "elo", "download", "tactics", "startup", "automatic"],
+        render: () => <SettingsSwitch atom={autoAccountSyncAtom} />,
+      },
       // Privacy settings
       {
         id: "telemetry",
@@ -760,6 +986,16 @@ export default function Page() {
         title: t("Settings.Repertoire"),
         description: t("Settings.Repertoire.Desc"),
         icon: <IconBook size="1rem" />,
+      },
+      discord: {
+        title: "Discord",
+        description: "Display your live chess analysis, training, and En Croissant logo on Discord",
+        icon: <IconBrandDiscord size="1rem" />,
+      },
+      system: {
+        title: "System",
+        description: "Configure PC startup and automatic background account sync",
+        icon: <IconDeviceDesktop size="1rem" />,
       },
       privacy: {
         title: t("Settings.Privacy"),
@@ -903,6 +1139,12 @@ export default function Page() {
             <Tabs.Tab value="repertoire" leftSection={<IconBook size="1rem" />}>
               {t("Settings.Repertoire")}
             </Tabs.Tab>
+            <Tabs.Tab value="discord" leftSection={<IconBrandDiscord size="1rem" />}>
+              Discord
+            </Tabs.Tab>
+            <Tabs.Tab value="system" leftSection={<IconDeviceDesktop size="1rem" />}>
+              System
+            </Tabs.Tab>
             <Tabs.Tab value="privacy" leftSection={<IconShield size="1rem" />}>
               {t("Settings.Privacy")}
             </Tabs.Tab>
@@ -1018,6 +1260,28 @@ export default function Page() {
                     {t("Settings.Repertoire.Desc")}
                   </Text>
                   {renderCategorySettings("repertoire")}
+                </Tabs.Panel>
+
+                <Tabs.Panel value="discord">
+                  <Text size="lg" fw={500} className={classes.title}>
+                    Discord Integration
+                  </Text>
+                  <Text size="xs" c="dimmed" mt={3} mb="lg">
+                    Display your live chess analysis, puzzles, opening training, and the official En
+                    Croissant logo on Discord
+                  </Text>
+                  <DiscordPresencePreviewCard />
+                  {renderCategorySettings("discord")}
+                </Tabs.Panel>
+
+                <Tabs.Panel value="system">
+                  <Text size="lg" fw={500} className={classes.title}>
+                    System & Startup
+                  </Text>
+                  <Text size="xs" c="dimmed" mt={3} mb="lg">
+                    Configure PC startup behavior and automatic background game sync
+                  </Text>
+                  {renderCategorySettings("system")}
                 </Tabs.Panel>
 
                 <Tabs.Panel value="privacy">

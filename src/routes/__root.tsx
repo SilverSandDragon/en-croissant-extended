@@ -30,6 +30,7 @@ import {
   tabsAtom,
 } from "@/state/atoms";
 import { keyMapAtom } from "@/state/keybinds";
+import { useDiscordPresence } from "@/utils/discordPresence";
 import { openFile } from "@/utils/files";
 import { createTab } from "@/utils/tabs";
 
@@ -94,6 +95,7 @@ export const Route = createRootRouteWithContext<{
 });
 
 function RootLayout() {
+  useDiscordPresence();
   const isNative = useAtomValue(nativeBarAtom);
   const navigate = useNavigate();
 

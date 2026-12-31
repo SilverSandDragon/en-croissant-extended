@@ -4,6 +4,7 @@
 )]
 
 mod chess;
+mod autostart;
 mod advanced_stats;
 mod advanced_stats_insights;
 mod advanced_stats_learning;
@@ -11,6 +12,7 @@ mod advanced_stats_metrics;
 mod advanced_stats_tactics;
 mod advanced_stats_time;
 mod db;
+mod discord;
 mod engine;
 mod error;
 mod game;
@@ -97,6 +99,7 @@ pub struct AppState {
     auth: AuthState,
     game_manager: GameManager,
     progress_state: ProgressStore,
+    discord: discord::DiscordManager,
 }
 
 #[tauri::command]
@@ -156,6 +159,10 @@ fn main() {
         .commands(tauri_specta::collect_commands!(
             close_splashscreen,
             get_startup_deep_link,
+            autostart::get_autostart_enabled,
+            autostart::set_autostart_enabled,
+            discord::update_discord_presence,
+            discord::get_discord_status,
             vision::recognize_chess_image,
             get_best_moves,
             analyze_game,
@@ -337,6 +344,8 @@ fn main() {
                 }
             }
 
+            autostart::refresh_autostart_path_if_enabled();
+
             // #[cfg(any(windows, target_os = "macos"))]
             // set_shadow(&app.get_webview_window("main").unwrap(), true).unwrap();
 
@@ -370,6 +379,7 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let state = app.state::<AppState>();
+                state.discord.shutdown();
                 for entry in state.engine_processes.iter() {
                     if let Ok(mut process) = entry.value().try_lock() {
                         process.kill_sync();
